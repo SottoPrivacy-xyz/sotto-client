@@ -1,0 +1,5 @@
+Token logos packaged with the extension (no network request is made to show them). Each logo belongs to its
+project and is shown only to identify the token. Source: Hyperliquid's public coin icons
+(app.hyperliquid.xyz/coins/<NAME>.svg, <NAME>_spot.svg, xyz:<TICKER>.svg), fetched 2026-12-01.
+Mapping in src/popup/ui.ts (PACKAGED): WHYPE -> HYPE, UBTC -> BTC, UETH -> ETH, USDT0 -> USDT, kHYPE -> KHYPE,
+EQTSLA -> TSLA, EQNVDA / wNVDAx -> NVDA.

@@ -1,0 +1,19 @@
+node_modules/
+dist/
+out/
+cache/
+.env
+.env.*
+!.env.example
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.DS_Store
+# local anvil deployment for `pnpm --filter @sotto/extension build:dev`
+packages/client/deployments/31337.json
+packages/circuits/build/
+# extension release outputs and signing keys
+apps/extension/dist-store/
+apps/extension/dist-devmode/
+*.pem
+*.crx

@@ -1,0 +1,4 @@
+dist/
+.e2e-profile-*/
+.playwright-browsers/
+.e2e-logs/

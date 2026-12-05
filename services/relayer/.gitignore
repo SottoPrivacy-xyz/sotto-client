@@ -1,0 +1,2 @@
+# local relayer state (RELAY_STATE_DIR=./state in .env.example): salted ban hashes, never committed
+state/

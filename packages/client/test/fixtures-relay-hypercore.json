@@ -1,0 +1,601 @@
+{
+ "_note": "Live Relay POST /quote answers (2026-11-30) with dummy addresses only; nothing was deposited. fund: 100 USDC Elysium -> HyperCore perps, user/refundTo 0x…dEaD, recipient 0x1111…; return: 100 USDC HyperCore perps -> Elysium, user/refundTo 0x1111…, recipient 0x2222…2223; gas: 2 USDC HyperCore -> native HYPE on Elysium.",
+ "fund": {
+  "requestId": "0x17960670945ead3a1e9735ea6e701e5e846d2bc7b326e65e7dcf6e9c407e59a1",
+  "steps": [
+   {
+    "id": "approve",
+    "action": "Confirm transaction in your wallet",
+    "description": "Sign an approval for USDC",
+    "kind": "transaction",
+    "items": [
+     {
+      "status": "incomplete",
+      "data": {
+       "from": "0x000000000000000000000000000000000000dEaD",
+       "to": "0xb47c4c8f73f009cc0c0d3f92b388d13e293f0b65",
+       "data": "0x095ea7b30000000000000000000000004cd00e387622c35bddb9b4c962c136462338bc310000000000000000000000000000000000000000000000000000000005f5e100",
+       "value": "0",
+       "chainId": 99901,
+       "gas": "74302",
+       "maxFeePerGas": "550000000",
+       "maxPriorityFeePerGas": "0"
+      }
+     }
+    ],
+    "requestId": "0x17960670945ead3a1e9735ea6e701e5e846d2bc7b326e65e7dcf6e9c407e59a1"
+   },
+   {
+    "id": "deposit",
+    "action": "Confirm transaction in your wallet",
+    "description": "Depositing funds to the relayer to execute the swap for USDC",
+    "kind": "transaction",
+    "items": [
+     {
+      "status": "incomplete",
+      "data": {
+       "from": "0x000000000000000000000000000000000000dEaD",
+       "to": "0x4cd00e387622c35bddb9b4c962c136462338bc31",
+       "data": "0xe8017952000000000000000000000000000000000000000000000000000000000000dead000000000000000000000000b47c4c8f73f009cc0c0d3f92b388d13e293f0b650000000000000000000000000000000000000000000000000000000005f5e100e9ca9001e917f924e63188cd57ba544a24a64c745865ea3b602846487fde9cb4",
+       "value": "0",
+       "chainId": 99901,
+       "gas": "77344",
+       "maxFeePerGas": "550000000",
+       "maxPriorityFeePerGas": "0"
+      },
+      "check": {
+       "endpoint": "/intents/status?requestId=0x17960670945ead3a1e9735ea6e701e5e846d2bc7b326e65e7dcf6e9c407e59a1",
+       "method": "GET"
+      }
+     }
+    ],
+    "requestId": "0x17960670945ead3a1e9735ea6e701e5e846d2bc7b326e65e7dcf6e9c407e59a1",
+    "depositAddress": ""
+   }
+  ],
+  "fees": {
+   "relayer": {
+    "currency": {
+     "chainId": 99901,
+     "address": "0xb47c4c8f73f009cc0c0d3f92b388d13e293f0b65",
+     "symbol": "USDC",
+     "name": "USDC",
+     "decimals": 6,
+     "metadata": {
+      "logoURI": "https://assets.relay.link/icons/currencies/usdc.png",
+      "verified": true
+     }
+    },
+    "amount": "170004",
+    "amountFormatted": "0.170004",
+    "amountUsd": "0.169967",
+    "minimumAmount": "170004"
+   }
+  },
+  "details": {
+   "currencyOut": {
+    "amount": "9982999600",
+    "minimumAmount": "9783339600"
+   }
+  },
+  "protocol": {
+   "v2": {
+    "orderId": "0xe9ca9001e917f924e63188cd57ba544a24a64c745865ea3b602846487fde9cb4",
+    "hubType": "onchain",
+    "orderData": {
+     "version": "v1",
+     "solverChainId": "base",
+     "solver": "0xf70da97812cb96acdf810712aa562db8dfa3dbef",
+     "salt": "0xe2464891ee3894384e15f8aeedd0fd94ce243af4a8e65ed74c856ec14f1da240",
+     "inputs": [
+      {
+       "payment": {
+        "chainId": "elysium",
+        "currency": "0xb47c4c8f73f009cc0c0d3f92b388d13e293f0b65",
+        "amount": "100000000",
+        "weight": "1"
+       },
+       "refunds": [
+        {
+         "chainId": "elysium",
+         "recipient": "0x000000000000000000000000000000000000dEaD",
+         "currency": "0xb47c4c8f73f009cc0c0d3f92b388d13e293f0b65",
+         "minimumAmount": "0",
+         "deadline": 1796671894,
+         "extraData": "0x0000000000000000000000000729e2a4716d9f7dd17858d5d504426d228697f7"
+        },
+        {
+         "chainId": "hyperliquid",
+         "recipient": "0x1111111111111111111111111111111111111111",
+         "currency": "0x00000000000000000000000000000000",
+         "minimumAmount": "0",
+         "deadline": 1796671894,
+         "extraData": "0x"
+        }
+       ]
+      }
+     ],
+     "output": {
+      "chainId": "hyperliquid",
+      "payments": [
+       {
+        "recipient": "0x1111111111111111111111111111111111111111",
+        "currency": "0x00000000000000000000000000000000",
+        "minimumAmount": "9783339600",
+        "expectedAmount": "9982999600"
+       }
+      ],
+      "calls": [],
+      "deadline": 1796671894,
+      "extraData": "0x"
+     },
+     "fees": []
+    },
+    "paymentDetails": {
+     "chainId": "elysium",
+     "depository": "0x4cd00e387622c35bddb9b4c962c136462338bc31",
+     "currency": "0xb47c4c8f73f009cc0c0d3f92b388d13e293f0b65",
+     "amount": "100000000"
+    }
+   }
+  }
+ },
+ "return": {
+  "requestId": "0x17960671096dd757e1d2fbab3057f34df6b6ea1de6dea566390b945dc6fc8ab2",
+  "steps": [
+   {
+    "id": "authorize",
+    "action": "Sign nonce-mapping for the deposit",
+    "description": "Sign the message that maps the deposit to the order",
+    "kind": "signature",
+    "items": [
+     {
+      "status": "incomplete",
+      "data": {
+       "sign": {
+        "signatureKind": "eip712",
+        "domain": {
+         "name": "RelayNonceMapping",
+         "version": "2",
+         "chainId": 1,
+         "verifyingContract": "0x0000000000000000000000000000000000000000"
+        },
+        "types": {
+         "NonceMapping": [
+          {
+           "name": "chainId",
+           "type": "string"
+          },
+          {
+           "name": "wallet",
+           "type": "address"
+          },
+          {
+           "name": "depositor",
+           "type": "address"
+          },
+          {
+           "name": "id",
+           "type": "bytes32"
+          },
+          {
+           "name": "nonce",
+           "type": "uint256"
+          }
+         ]
+        },
+        "value": {
+         "chainId": "hyperliquid",
+         "wallet": "0x1111111111111111111111111111111111111111",
+         "nonce": 1796067109089,
+         "id": "0x6094c5330a1807f5233f59cbc1e92b961992bac765dc83415f5cdd8ba67de31a",
+         "depositor": "0x1111111111111111111111111111111111111111"
+        },
+        "primaryType": "NonceMapping"
+       },
+       "post": {
+        "endpoint": "/authorize",
+        "method": "POST",
+        "body": {
+         "type": "nonce-mapping",
+         "walletChainId": 1337,
+         "wallet": "0x1111111111111111111111111111111111111111",
+         "nonce": 1796067109089,
+         "id": "0x6094c5330a1807f5233f59cbc1e92b961992bac765dc83415f5cdd8ba67de31a",
+         "depositor": "0x1111111111111111111111111111111111111111",
+         "signatureChainId": 1
+        }
+       }
+      }
+     }
+    ],
+    "requestId": "0x17960671096dd757e1d2fbab3057f34df6b6ea1de6dea566390b945dc6fc8ab2"
+   },
+   {
+    "id": "deposit",
+    "action": "Confirm transaction in your wallet",
+    "description": "Depositing funds to the relayer to execute the swap for USDC",
+    "kind": "transaction",
+    "items": [
+     {
+      "status": "incomplete",
+      "data": {
+       "action": {
+        "type": "sendAsset",
+        "parameters": {
+         "hyperliquidChain": "Mainnet",
+         "destination": "0x66cf0aace1b4e562593bec10ec7868fba9932224",
+         "sourceDex": "",
+         "destinationDex": "",
+         "token": "USDC:0x6d1e7cde53ba9467b783cb7c530ce054",
+         "amount": "100.000000",
+         "fromSubAccount": "",
+         "nonce": 1796067109089
+        }
+       },
+       "nonce": 1796067109089,
+       "eip712Types": {
+        "HyperliquidTransaction:SendAsset": [
+         {
+          "name": "hyperliquidChain",
+          "type": "string"
+         },
+         {
+          "name": "destination",
+          "type": "string"
+         },
+         {
+          "name": "sourceDex",
+          "type": "string"
+         },
+         {
+          "name": "destinationDex",
+          "type": "string"
+         },
+         {
+          "name": "token",
+          "type": "string"
+         },
+         {
+          "name": "amount",
+          "type": "string"
+         },
+         {
+          "name": "fromSubAccount",
+          "type": "string"
+         },
+         {
+          "name": "nonce",
+          "type": "uint64"
+         }
+        ]
+       },
+       "eip712PrimaryType": "HyperliquidTransaction:SendAsset"
+      },
+      "check": {
+       "endpoint": "/intents/status?requestId=0x17960671096dd757e1d2fbab3057f34df6b6ea1de6dea566390b945dc6fc8ab2",
+       "method": "GET"
+      }
+     }
+    ],
+    "requestId": "0x17960671096dd757e1d2fbab3057f34df6b6ea1de6dea566390b945dc6fc8ab2",
+    "depositAddress": ""
+   }
+  ],
+  "fees": {
+   "relayer": {
+    "currency": {
+     "chainId": 1337,
+     "address": "0x00000000000000000000000000000000",
+     "symbol": "USDC",
+     "name": "USDC (Perps)",
+     "decimals": 8,
+     "metadata": {
+      "logoURI": "https://ethereum-optimism.github.io/data/USDC/logo.png",
+      "verified": true
+     }
+    },
+    "amount": "4279400",
+    "amountFormatted": "0.042794",
+    "amountUsd": "0.042781",
+    "minimumAmount": "4279400"
+   }
+  },
+  "details": {
+   "currencyOut": {
+    "amount": "99957206",
+    "minimumAmount": "97958062"
+   }
+  },
+  "protocol": {
+   "v2": {
+    "orderId": "0x6094c5330a1807f5233f59cbc1e92b961992bac765dc83415f5cdd8ba67de31a",
+    "hubType": "onchain",
+    "orderData": {
+     "version": "v1",
+     "solverChainId": "base",
+     "solver": "0xf70da97812cb96acdf810712aa562db8dfa3dbef",
+     "salt": "0x809e4827e345d0bead58ee460dd00e13c2cd1f5f9a797bdfa9c2c0115cb245fe",
+     "inputs": [
+      {
+       "payment": {
+        "chainId": "hyperliquid",
+        "currency": "0x00000000000000000000000000000000",
+        "amount": "10000000000",
+        "weight": "1"
+       },
+       "refunds": [
+        {
+         "chainId": "hyperliquid",
+         "recipient": "0x1111111111111111111111111111111111111111",
+         "currency": "0x00000000000000000000000000000000",
+         "minimumAmount": "0",
+         "deadline": 1796671909,
+         "extraData": "0x"
+        },
+        {
+         "chainId": "elysium",
+         "recipient": "0x2222222222222222222222222222222222222223",
+         "currency": "0xb47c4c8f73f009cc0c0d3f92b388d13e293f0b65",
+         "minimumAmount": "0",
+         "deadline": 1796671909,
+         "extraData": "0x0000000000000000000000000729e2a4716d9f7dd17858d5d504426d228697f7"
+        }
+       ]
+      }
+     ],
+     "output": {
+      "chainId": "elysium",
+      "payments": [
+       {
+        "recipient": "0x2222222222222222222222222222222222222223",
+        "currency": "0xb47c4c8f73f009cc0c0d3f92b388d13e293f0b65",
+        "minimumAmount": "97958062",
+        "expectedAmount": "99957206"
+       }
+      ],
+      "calls": [],
+      "deadline": 1796671909,
+      "extraData": "0x0000000000000000000000000729e2a4716d9f7dd17858d5d504426d228697f7"
+     },
+     "fees": []
+    },
+    "paymentDetails": {
+     "chainId": "hyperliquid",
+     "depository": "0x66cf0aace1b4e562593bec10ec7868fba9932224",
+     "currency": "0x00000000000000000000000000000000",
+     "amount": "10000000000"
+    }
+   }
+  }
+ },
+ "gas": {
+  "requestId": "0x179606731176127e45f798e73145acd1aceb356874ed475f2d1fe7c1286876e0",
+  "steps": [
+   {
+    "id": "authorize",
+    "action": "Sign nonce-mapping for the deposit",
+    "description": "Sign the message that maps the deposit to the order",
+    "kind": "signature",
+    "items": [
+     {
+      "status": "incomplete",
+      "data": {
+       "sign": {
+        "signatureKind": "eip712",
+        "domain": {
+         "name": "RelayNonceMapping",
+         "version": "2",
+         "chainId": 1,
+         "verifyingContract": "0x0000000000000000000000000000000000000000"
+        },
+        "types": {
+         "NonceMapping": [
+          {
+           "name": "chainId",
+           "type": "string"
+          },
+          {
+           "name": "wallet",
+           "type": "address"
+          },
+          {
+           "name": "depositor",
+           "type": "address"
+          },
+          {
+           "name": "id",
+           "type": "bytes32"
+          },
+          {
+           "name": "nonce",
+           "type": "uint256"
+          }
+         ]
+        },
+        "value": {
+         "chainId": "hyperliquid",
+         "wallet": "0x1111111111111111111111111111111111111111",
+         "nonce": 1796067311124,
+         "id": "0x0cdb0c4e928dfd3bcee403e0fb7db5af9d52a58e23c53b82f212749d77f516a8",
+         "depositor": "0x1111111111111111111111111111111111111111"
+        },
+        "primaryType": "NonceMapping"
+       },
+       "post": {
+        "endpoint": "/authorize",
+        "method": "POST",
+        "body": {
+         "type": "nonce-mapping",
+         "walletChainId": 1337,
+         "wallet": "0x1111111111111111111111111111111111111111",
+         "nonce": 1796067311124,
+         "id": "0x0cdb0c4e928dfd3bcee403e0fb7db5af9d52a58e23c53b82f212749d77f516a8",
+         "depositor": "0x1111111111111111111111111111111111111111",
+         "signatureChainId": 1
+        }
+       }
+      }
+     }
+    ],
+    "requestId": "0x179606731176127e45f798e73145acd1aceb356874ed475f2d1fe7c1286876e0"
+   },
+   {
+    "id": "deposit",
+    "action": "Confirm transaction in your wallet",
+    "description": "Depositing funds to the relayer to execute the swap for HYPE",
+    "kind": "transaction",
+    "items": [
+     {
+      "status": "incomplete",
+      "data": {
+       "action": {
+        "type": "sendAsset",
+        "parameters": {
+         "hyperliquidChain": "Mainnet",
+         "destination": "0x66cf0aace1b4e562593bec10ec7868fba9932224",
+         "sourceDex": "",
+         "destinationDex": "",
+         "token": "USDC:0x6d1e7cde53ba9467b783cb7c530ce054",
+         "amount": "2.000000",
+         "fromSubAccount": "",
+         "nonce": 1796067311124
+        }
+       },
+       "nonce": 1796067311124,
+       "eip712Types": {
+        "HyperliquidTransaction:SendAsset": [
+         {
+          "name": "hyperliquidChain",
+          "type": "string"
+         },
+         {
+          "name": "destination",
+          "type": "string"
+         },
+         {
+          "name": "sourceDex",
+          "type": "string"
+         },
+         {
+          "name": "destinationDex",
+          "type": "string"
+         },
+         {
+          "name": "token",
+          "type": "string"
+         },
+         {
+          "name": "amount",
+          "type": "string"
+         },
+         {
+          "name": "fromSubAccount",
+          "type": "string"
+         },
+         {
+          "name": "nonce",
+          "type": "uint64"
+         }
+        ]
+       },
+       "eip712PrimaryType": "HyperliquidTransaction:SendAsset"
+      },
+      "check": {
+       "endpoint": "/intents/status?requestId=0x179606731176127e45f798e73145acd1aceb356874ed475f2d1fe7c1286876e0",
+       "method": "GET"
+      }
+     }
+    ],
+    "requestId": "0x179606731176127e45f798e73145acd1aceb356874ed475f2d1fe7c1286876e0",
+    "depositAddress": ""
+   }
+  ],
+  "fees": {
+   "relayer": {
+    "currency": {
+     "chainId": 1337,
+     "address": "0x00000000000000000000000000000000",
+     "symbol": "USDC",
+     "name": "USDC (Perps)",
+     "decimals": 8,
+     "metadata": {
+      "logoURI": "https://ethereum-optimism.github.io/data/USDC/logo.png",
+      "verified": true
+     }
+    },
+    "amount": "4515200",
+    "amountFormatted": "0.045152",
+    "amountUsd": "0.045132",
+    "minimumAmount": "4515200"
+   }
+  },
+  "details": {
+   "currencyOut": {
+    "amount": "30239069631905335",
+    "minimumAmount": "29226060799236506"
+   }
+  },
+  "protocol": {
+   "v2": {
+    "orderId": "0x0cdb0c4e928dfd3bcee403e0fb7db5af9d52a58e23c53b82f212749d77f516a8",
+    "hubType": "onchain",
+    "orderData": {
+     "version": "v1",
+     "solverChainId": "base",
+     "solver": "0xf70da97812cb96acdf810712aa562db8dfa3dbef",
+     "salt": "0xcc1a1ec4c5d24d8b69f145dc01c150080ed4b300e9348cd205804fcad07c6d60",
+     "inputs": [
+      {
+       "payment": {
+        "chainId": "hyperliquid",
+        "currency": "0x00000000000000000000000000000000",
+        "amount": "200000000",
+        "weight": "1"
+       },
+       "refunds": [
+        {
+         "chainId": "hyperliquid",
+         "recipient": "0x1111111111111111111111111111111111111111",
+         "currency": "0x00000000000000000000000000000000",
+         "minimumAmount": "0",
+         "deadline": 1796672111,
+         "extraData": "0x"
+        },
+        {
+         "chainId": "elysium",
+         "recipient": "0x2222222222222222222222222222222222222223",
+         "currency": "0xb47c4c8f73f009cc0c0d3f92b388d13e293f0b65",
+         "minimumAmount": "0",
+         "deadline": 1796672111,
+         "extraData": "0x0000000000000000000000000729e2a4716d9f7dd17858d5d504426d228697f7"
+        }
+       ]
+      }
+     ],
+     "output": {
+      "chainId": "elysium",
+      "payments": [
+       {
+        "recipient": "0x2222222222222222222222222222222222222223",
+        "currency": "0x0000000000000000000000000000000000000000",
+        "minimumAmount": "29226060799236506",
+        "expectedAmount": "30239069631905335"
+       }
+      ],
+      "calls": [],
+      "deadline": 1796672111,
+      "extraData": "0x0000000000000000000000000729e2a4716d9f7dd17858d5d504426d228697f7"
+     },
+     "fees": []
+    },
+    "paymentDetails": {
+     "chainId": "hyperliquid",
+     "depository": "0x66cf0aace1b4e562593bec10ec7868fba9932224",
+     "currency": "0x00000000000000000000000000000000",
+     "amount": "200000000"
+    }
+   }
+  }
+ }
+}

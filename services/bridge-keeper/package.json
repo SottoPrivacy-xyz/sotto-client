@@ -1,0 +1,21 @@
+{
+  "name": "@sotto/bridge-keeper",
+  "private": true,
+  "version": "0.0.1",
+  "type": "module",
+  "scripts": {
+    "start": "node --import tsx src/index.ts",
+    "test": "node --import tsx --test test/*.test.ts",
+    "typecheck": "tsc --noEmit -p ."
+  },
+  "dependencies": {
+    "@sotto/rpc": "workspace:*",
+    "@sotto/client": "workspace:*",
+    "viem": "^2.31.0"
+  },
+  "devDependencies": {
+    "tsx": "^4.19.0",
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.0"
+  }
+}

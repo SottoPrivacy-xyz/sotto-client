@@ -1,0 +1,19 @@
+{
+  "circuit": "noir/vault",
+  "noir": "1.0.0+275d3ab1a5c916c6ea73e8d6b943f685f574500c",
+  "noir_wasm": "1.0.0",
+  "bbjs": "6.0.0",
+  "flavour": "UltraHonk, keccak transcript, zero-knowledge (bb.js verifierTarget \"evm\")",
+  "gates": 13000,
+  "acirOpcodes": 1615,
+  "circuitSize": 16384,
+  "publicInputs": 12,
+  "sha256": {
+    "vault.json": "a4635694c96c16de6d64a42f43830e5d3a1ae5fd36f42b35303558eea2070550",
+    "vault.vk": "a527b0fd2176ab124c1502b5f36e35bd5eea940c2f3377186b5f525f1e74d356",
+    "crs.g1": "424e8de36519d1be0d9c894a203c5fad13038bd05710ffe8a270e2469db438a2",
+    "crs.g2": "01797bfc4de5a96f0e516a9ea4537d18786dc30cb991aca4274c95822b69c32f",
+    "VaultHonkVerifier.sol": "a8335c888a8cc4243504d2343b537263103faa4c4d498d8265560322a40542f8",
+    "VaultHonkVerifierOpt.sol": "0a5a37f2734522e618b4d6cc9cf97be04fe07c7d98299930c3704582ea22d59c"
+  }
+}

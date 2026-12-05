@@ -1,0 +1,15 @@
+{
+  "name": "@sotto/circuits",
+  "private": true,
+  "version": "0.0.1",
+  "description": "Noir vault circuit (UltraHonk) and the compiled artifacts the client proves with",
+  "scripts": {
+    "build:noir": "node scripts/build-noir.mjs",
+    "check:noir": "node scripts/build-noir.mjs --check"
+  },
+  "dependencies": {
+    "@aztec-foundation/bb.js": "6.0.0",
+    "@noir-lang/noir_js": "1.0.0",
+    "@noir-lang/noir_wasm": "1.0.0"
+  }
+}

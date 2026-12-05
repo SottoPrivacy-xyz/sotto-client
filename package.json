@@ -1,0 +1,16 @@
+{
+  "name": "sotto",
+  "private": true,
+  "version": "0.0.1",
+  "description": "Sotto: privacy layer on Elysium. Client library, wallet extension and services (off-chain code)",
+  "license": "MIT",
+  "packageManager": "pnpm@9.15.0",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "pnpm -r test",
+    "client:test": "pnpm --filter @sotto/client test",
+    "circuits:check": "pnpm --filter @sotto/circuits check:noir"
+  }
+}

@@ -1,0 +1,10 @@
+* text=auto eol=lf
+
+# binary circuit artifacts and assets
+*.g1 binary
+*.g2 binary
+*.vk binary
+*.png binary
+*.woff2 binary
+*.ttf binary
+*.bin binary
