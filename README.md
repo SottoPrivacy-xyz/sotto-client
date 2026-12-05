@@ -40,7 +40,7 @@ Elysium mainnet contract addresses: `packages/client/deployments/99901.json`.
 
 ## Run the tests
 
-Requirements: Node 22 or newer, pnpm 9.15 (`corepack enable` picks the version from `package.json`).
+Requirements: Node 24 or newer, pnpm 9.15 (`corepack enable` picks the version from `package.json`).
 
 ```bash
 pnpm install
