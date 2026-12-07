@@ -800,3 +800,36 @@ test('auto-lock: a HyperEVM send is a user action; its quote is not', async () =
   assert.equal(extendsSession({ from: 'site', method: 'sotto_hyperEvmQuote' }), false)
   assert.equal(extendsSession({ from: 'site', method: 'sotto_hyperEvmJobs' }), false)
 })
+
+test('HyperEVM as HYPE: the extension adapter (connectBridge.ts) offers HYPE and passes the asset to the bridge', async () => {
+  const { connectBridge } = await import('../src/background/connectBridge')
+  withHyperEvm(b) // the wallet fake; the bridge below replaces its hyperEvm
+  const seen: unknown[] = []
+  const activity: any[] = []
+  const bridge = {
+    availability: () => ({ ok: true as const }),
+    assets: () => ['USDC', 'HYPE'],
+    async quote(amount: string, recipient: string, o: { asset?: string } = {}) {
+      seen.push(o.asset ?? 'USDC')
+      const hype = o.asset === 'HYPE'
+      return {
+        id: `q${seen.length}`, recipient, expiresAt: b.t + 60_000, feeVisible: false, asset: hype ? 'HYPE' : 'USDC', assetDecimals: hype ? 18 : 6,
+        costs: { amount, vaultOutflow: '5.2025', bridgeFee: '0.0025', keeperFee: '0.2', relayFee: '0.03', expectedArrival: hype ? '0.124' : '4.97', minArrival: hype ? '0.119' : '4.8', total: '5.2025', relayerFee: '0.002', relayerFeeToken: 'HYPE' },
+      }
+    },
+    async jobs() { return [] },
+    async send(id: string) { seen.push(`send ${id}`); return { id: 'job-h', recipient: HTO, amount: '5000000', asset: 'HYPE', stage: 'sent', vaultTx: '0xv' } },
+  }
+  b.hyperEvm = () => connectBridge(bridge as any, { keepAlive: (fn) => fn(), logActivity: async (a) => { activity.push(a) } })
+  await connected()
+  assert.ok(((await req(SITE, 'sotto_getState')) as any).capabilities.includes('hyperevmHype'))
+  const q = (await req(SITE, 'sotto_hyperEvmQuote', { amount: '5000000', to: HTO, asset: 'HYPE' })) as any
+  assert.equal(q.asset, 'HYPE')
+  assert.equal(q.receive, '124000000000000000')
+  b.approvals.length = 0
+  await req(SITE, 'sotto_hyperEvmSend', { quoteId: q.quoteId })
+  assert.equal(b.approvals[0].payload.title, 'Send to HyperEVM as HYPE')
+  assert.equal(((await req(SITE, 'sotto_hyperEvmQuote', { amount: '5000000', to: HTO })) as any).asset, 'USDC', 'USDC stays the default')
+  assert.deepEqual(seen, ['HYPE', 'send q1', 'USDC'])
+  assert.equal(activity[0].amount, '-5 USDC')
+})

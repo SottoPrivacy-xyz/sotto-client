@@ -35,6 +35,7 @@ import { createRelayer } from '../integrations/relayer'
 import { PerpsService, type PerpsChain } from '../integrations/perps'
 import { perpsActions } from './perpsActions'
 import { SottoConnect, isSottoMethod, type ConnectBackend, type ConnectGrants } from './connect'
+import { connectBridge } from './connectBridge'
 import { extendsSession } from './autolock'
 import { backgroundAccounts, identityNotice, IDENTITY_NOTICE_FLAG } from './legacy'
 import { bridgeSendMismatch, withdrawMismatch, QUOTE_KEEP_MS, type BridgeQuoteRecord, type ExitPreviewRecord } from './sendBinding'
@@ -537,17 +538,7 @@ const connectBackend: ConnectBackend = {
   hyperEvm(chainId) {
     const n = network(chainId)
     if (!n) throw new Error('unknown network')
-    const b = hyperEvm(n)
-    return {
-      availability: () => b.availability(),
-      quote: (amount, recipient) => b.quote(amount, recipient),
-      jobs: () => b.jobs(),
-      async send(quoteId, o) {
-        const job = await keepAlive(() => b.send(quoteId, o))
-        await logActivity({ kind: 'bridge', title: 'Sent to HyperEVM', detail: `to ${job.recipient.slice(0, 6)}…${job.recipient.slice(-4)} (from the site)`, amount: `-${formatUnits(BigInt(job.amount), 6)} USDC`, status: 'pending', private: true, hash: job.vaultTx })
-        return job
-      },
-    }
+    return connectBridge(hyperEvm(n), { keepAlive, logActivity })
   },
   async tokenInfo(chainId, token) {
     const n = network(chainId)!
