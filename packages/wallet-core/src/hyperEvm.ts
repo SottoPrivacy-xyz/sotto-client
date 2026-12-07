@@ -119,7 +119,7 @@ export class HyperEvmBridge {
     const transferIndex = crypto.getRandomValues(new Uint32Array(1))[0] // CSPRNG, never a counter (privacy audit #1)
     const plan = planHyperEvmSend(this.d.keys, ends, { transferIndex, amount, recipient: getAddress(recipient), asset, hypePriceUsd, now: Math.floor(this.now() / 1000), config: { bridgeFeeBps: feeBps } })
     const raw = await fetchPerpsQuote(hyperEvmSendQuoteRequest(plan), { proxyUrl: this.d.keeperUrl, fetch: this.f })
-    const q = checkHyperEvmSendQuote(raw, plan) // throws on anything we did not plan (the proxy is not trusted)
+    const q = checkHyperEvmSendQuote(raw, plan, undefined, { now: this.now() }) // throws on anything we did not plan (the proxy is not trusted)
     const c = hyperEvmSendCosts(plan, q)
     const out = (v: bigint) => formatUnits(v, c.decimals)
     const id = rid()
