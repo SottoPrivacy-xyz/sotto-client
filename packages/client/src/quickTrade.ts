@@ -30,6 +30,7 @@
 import { getAddress, type Address } from 'viem'
 import type { QuoteKey } from './quoteBook'
 import type { OpTimeline } from './timeline'
+import type { SwapLimit } from './vaultWallet'
 
 export type QuickSide = 'buy' | 'sell'
 
@@ -50,7 +51,7 @@ export interface QuickPrepared {
   readonly verified?: boolean
   verify?(): Promise<void>
   cancel(): void
-  submitWith(op: OpTimeline): Promise<unknown>
+  submitWith(op: OpTimeline, limit?: SwapLimit): Promise<unknown>
 }
 
 /** what identifies a side's selection (the persisted prepared swap must match it) */
@@ -244,10 +245,7 @@ export class QuickTrades {
   take(token: Address, side: QuickSide, want: { amount?: bigint; fractionBps?: number; slippageBps?: number }): QuickPrepared | undefined {
     const x = this.m.get(getAddress(token))
     const s = side === 'buy' ? x?.buy : x?.sell
-    if (!x || !s?.p || s.p.state !== 'ready') return undefined
-    if (side === 'buy' && want.amount !== s.amount) return undefined
-    if (side === 'sell' && want.fractionBps !== s.bps) return undefined
-    if (want.slippageBps !== undefined && want.slippageBps !== (s.slippageBps ?? 300)) return undefined
+    if (!x || !s?.p || !this.peek(token, side, want)) return undefined
     if (this.sellMoved(x.token, s)) {
       // made for another position (a buy landed since): never sold through; its notes are freed for the click's own
       // proof and the next look prepares the new position at once
@@ -264,6 +262,15 @@ export class QuickTrades {
       this.h.forget?.(x.token, side)
     } catch {}
     return p
+  }
+
+  /** the ready prepared swap for exactly this trade; it stays in the manager (a quote shows its minimum) */
+  peek(token: Address, side: QuickSide, want: { amount?: bigint; fractionBps?: number; slippageBps?: number }): QuickPrepared | undefined {
+    const x = this.m.get(getAddress(token))
+    const s = side === 'buy' ? x?.buy : x?.sell
+    if (!s?.p || s.p.state !== 'ready') return undefined
+    if (side === 'buy' ? want.amount !== s.amount : want.fractionBps !== s.bps) return undefined
+    return want.slippageBps !== undefined && want.slippageBps !== (s.slippageBps ?? 300) ? undefined : s.p
   }
 
   /** one look at every prepared swap (the timer calls it; tests too). At most one preparation runs at a time. */

@@ -35,6 +35,11 @@ export const SOTTO_ERRORS = {
   quoteExpired: 5002,
   /** relayer / indexer / hl-proxy / keeper unreachable, no route, no USD price */
   serviceUnavailable: 5003,
+  /**
+   * a trade reached the relayer and may still go through (data.sent 'unknown', data.refused, data.hash), or an earlier equal
+   * try went through (data.reason 'EARLIER_LANDED', data.hash): look before trying again
+   */
+  outcomeUnknown: 5004,
 } as const
 export type SottoErrorCode = (typeof SOTTO_ERRORS)[keyof typeof SOTTO_ERRORS]
 
@@ -56,8 +61,9 @@ export interface SottoSession {
  * (sotto_hyperEvmQuote / sotto_hyperEvmSend) arrived with extension 1.0.10: an older wallet lacks them.
  * 'hyperevmHype': sotto_hyperEvmQuote accepts `asset: 'HYPE'` (the recipient gets native HYPE); never send `asset`
  * to a wallet without it (an older one would ignore it and pay out USDC).
+ * 'dapp': the small tier of third-party sites (their client is @sottoprivacy/sdk/dapp); never reported to the official site.
  */
-export type SottoCapability = 'swap' | 'tickets' | 'perps' | 'perpsFunding' | 'balances' | 'hlSpot' | 'hyperevm' | 'hyperevmHype'
+export type SottoCapability = 'swap' | 'tickets' | 'perps' | 'perpsFunding' | 'balances' | 'hlSpot' | 'hyperevm' | 'hyperevmHype' | 'dapp'
 
 /** what the recipient gets on HyperEVM (the private balance pays USDC either way) */
 export type SottoHyperEvmAsset = 'USDC' | 'HYPE'
@@ -99,15 +105,21 @@ export interface SottoQuoteParams {
 
 export interface SottoQuote {
   quoteId: string
-  /** what the swap really spends: the requested amount rounded for privacy (privacy audit #3); absent from older wallets */
+  /**
+   * the most that leaves the balance of tokenIn: the requested amount rounded for privacy (privacy audit #3), and the
+   * relayer fee when tokenIn pays it (no `gasFee` then); absent from older wallets
+   */
   amountIn?: string
   /** expected output, after the 0.3 % swap fee */
   amountOut: string
+  /** the swap with this quote never returns less */
   minOut: string
   /** the 0.3 % swap fee, in tokenIn */
   feeAmount: string
-  /** the relayer fee the swap pays from a WHYPE gas note, checked against the wallet's own cap */
+  /** the relayer fee: the MOST the swap pays from a private WHYPE note (absent: it is part of amountIn) */
   gasFee?: string
+  /** how many transactions the swap may take when it is more than one (notes are merged first) */
+  transactions?: number
   route: string
   /** ms since epoch; a quote can be executed once, until then */
   expiresAt: number
@@ -308,6 +320,8 @@ export interface SottoPerpsOrderParams {
   tp?: string
   sl?: string
   reduceOnly?: boolean
+  /** the account the page shows, see sotto_perpsClose */
+  account?: string
 }
 
 export interface SottoPerpsOrderResult {
@@ -415,9 +429,13 @@ export interface SottoMethods {
   sotto_perpsFund: { params: { amountUsd: number }; result: SottoJob }
   sotto_perpsOrder: { params: SottoPerpsOrderParams; result: SottoPerpsOrderResult }
   sotto_perpsCancel: { params: { coin: string; oid: number }; result: true }
-  sotto_perpsClose: { params: { coin: string; sizeUsd?: number }; result: { status: string; avgPx?: string } }
+  /**
+   * `account` (here, in sotto_perpsOrder and in sotto_perpsWithdraw): the account the page shows, from sotto_perpsState. The wallet
+   * refuses with -32602, reason ACCOUNT_CHANGED, when another one is in use by then. Only with balances shared; older wallets ignore it
+   */
+  sotto_perpsClose: { params: { coin: string; sizeUsd?: number; account?: string }; result: { status: string; avgPx?: string } }
   /** `all: true` closes every position and order and ends the perps session; timing default 'private' (5-60 min) */
-  sotto_perpsWithdraw: { params: ({ amountUsd: number } | { all: true }) & { timing?: 'now' | 'private' }; result: SottoJob }
+  sotto_perpsWithdraw: { params: ({ amountUsd: number } | { all: true }) & { timing?: 'now' | 'private'; account?: string }; result: SottoJob }
   /** a private send of USDC to HyperEVM: the costs first (needs balance sharing; extension 1.0.10+, else 4200) */
   sotto_hyperEvmQuote: { params: SottoHyperEvmQuoteParams; result: SottoHyperEvmQuote }
   /** send a quote: always the approval window; a USDC relayer fee only with allowVisibleFee */
@@ -526,7 +544,7 @@ export class SottoConnectClient {
   perpsFund = (p: { amountUsd: number }) => this.request('sotto_perpsFund', p)
   perpsOrder = (p: SottoPerpsOrderParams) => this.request('sotto_perpsOrder', p)
   perpsCancel = (p: { coin: string; oid: number }) => this.request('sotto_perpsCancel', p)
-  perpsClose = (p: { coin: string; sizeUsd?: number }) => this.request('sotto_perpsClose', p)
+  perpsClose = (p: SottoMethods['sotto_perpsClose']['params']) => this.request('sotto_perpsClose', p)
   perpsWithdraw = (p: SottoMethods['sotto_perpsWithdraw']['params']) => this.request('sotto_perpsWithdraw', p)
   hyperEvmQuote = (p: SottoHyperEvmQuoteParams) => this.request('sotto_hyperEvmQuote', p)
   hyperEvmSend = (p: SottoHyperEvmSendParams) => this.request('sotto_hyperEvmSend', p)

@@ -32,7 +32,7 @@ import { hkdf } from '@noble/hashes/hkdf'
 import { sha256 } from '@noble/hashes/sha2'
 import { bytesToHex, hexToBytes, randomBytes, utf8ToBytes } from '@noble/hashes/utils'
 import { xchacha20poly1305 } from '@noble/ciphers/chacha'
-import { encodeAddress, encodePaymentLink } from '@sotto/client'
+import { encodeAddress, encodePaymentLink, withStoreLock } from '@sotto/client'
 
 import { Keyring, type KeyringOptions } from './keyring'
 import type { KV } from './kv'
@@ -349,6 +349,14 @@ export class SiteWalletHost {
 
   // ---------------------------------------------------------------- create / import / backup
 
+  /**
+   * One tab at a time changes the list of wallets: a wallet that another tab adds must not drop out of it, and two tabs that
+   * each make the first wallet must not end up with two passwords (no password would open both). Only local work runs here
+   */
+  private listed<T>(fn: () => Promise<T>): Promise<T> {
+    return withStoreLock('sotto-site-wallets', fn, Infinity, Infinity)
+  }
+
   private newId() {
     return this.opts.newId?.() ?? bytesToHex(randomBytes(8))
   }
@@ -407,7 +415,11 @@ export class SiteWalletHost {
     await this.throttled(() => new Keyring(prefixedKV(this.kv, `w/${list[0].id}/`), this.ringOpts).revealMnemonic(password))
   }
 
-  private async add(phrase: string, password: string, name: string | undefined, backedUp: boolean) {
+  private add(phrase: string, password: string, name: string | undefined, backedUp: boolean) {
+    return this.listed(() => this.addNow(phrase, password, name, backedUp))
+  }
+
+  private async addNow(phrase: string, password: string, name: string | undefined, backedUp: boolean) {
     await this.checkPassword(password)
     const id = this.newId()
     const ring = new Keyring(prefixedKV(this.kv, `w/${id}/`), this.ringOpts)
@@ -446,8 +458,7 @@ export class SiteWalletHost {
     const pairs = Array.isArray(words) ? words.filter((w): w is { index: number; word: string } => typeof w?.index === 'number' && typeof w?.word === 'string') : []
     // three DIFFERENT words (I-3: the same index three times is not a backup check)
     if (pairs.length < 3 || new Set(pairs.map((w) => w.index)).size !== pairs.length || !ring.verifyWords(pairs)) return { ok: false }
-    const list = await this.index()
-    await this.kv.set(SITE_STORE.index, list.map((w) => (w.id === id ? { ...w, backedUp: true } : w)))
+    await this.listed(async () => this.kv.set(SITE_STORE.index, (await this.index()).map((w) => (w.id === id ? { ...w, backedUp: true } : w))))
     return { ok: true }
   }
 
@@ -635,15 +646,18 @@ export class SiteWalletHost {
   async remove(id: string, password: string) {
     await this.checkPassword(password)
     const ring = this.ring(id)
-    await ring.reset()
-    this.rings.delete(id)
-    const list = (await this.index()).filter((w) => w.id !== id)
-    await this.kv.set(SITE_STORE.index, list)
-    if (!list.length) {
-      await this.kv.remove(SITE_STORE.passkey)
-      await this.kv.remove(SITE_STORE.passkeyKey)
-      this.lock()
-    }
+    const left = await this.listed(async () => {
+      await ring.reset()
+      this.rings.delete(id)
+      const list = (await this.index()).filter((w) => w.id !== id)
+      await this.kv.set(SITE_STORE.index, list)
+      if (!list.length) {
+        await this.kv.remove(SITE_STORE.passkey)
+        await this.kv.remove(SITE_STORE.passkeyKey)
+      }
+      return list.length
+    })
+    if (!left) this.lock()
     return this.status()
   }
 

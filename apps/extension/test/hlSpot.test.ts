@@ -21,7 +21,7 @@ async function funded(amount = '1000') {
   const svc = new PerpsService({
     keys, store: new EncryptedStore(new MemoryStore(), keys), chainId: 99901, hlApi: b.hlUrl, keeperUrl: b.keeperUrl, builder: FAKE_BUILDER,
     deployment: { perpsBridge: FAKE_BRIDGE, USDC: RELAY.usdc[99901], WHYPE }, vault: b.vault, chain: b.chain, fetch: b.fetch,
-    returnDelay: { minMs: MIN, maxMs: 2 * MIN },
+    returnDelay: { minMs: MIN, maxMs: 2 * MIN }, scanPace: { weight: 1e9 },
   })
   const q = await svc.fundQuote(amount)
   await svc.fund(q.id)

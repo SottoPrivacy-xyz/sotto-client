@@ -35,6 +35,8 @@ export class FakeHyperliquid {
   accounts = new Map<string, Acct>()
   sent: any[] = []
   oid = 1000
+  /** the time of ledger entries (tests that move the clock) */
+  now = () => Date.now()
   requireBuilder: { b: string; f: number } | null = null
   /** a sendAsset to Relay's HyperCore depository (a return / gas drop) */
   onRelayDeposit?: (user: Address, nonce: number, amount: string) => void
@@ -72,7 +74,7 @@ export class FakeHyperliquid {
   credit(a: string, usdc: number, from: string = '0x00000000000000000000000000000000005017e5') {
     const x = this.acct(a)
     x.perp[''].usdc += usdc
-    x.ledger.push({ time: Date.now(), hash: toHex(x.ledger.length, { size: 32 }), delta: { type: 'send', usdc: String(usdc), user: lc(from), destination: lc(a), token: 'USDC', amount: String(usdc) } })
+    x.ledger.push({ time: this.now(), hash: toHex(x.ledger.length, { size: 32 }), delta: { type: 'send', usdc: String(usdc), user: lc(from), destination: lc(a), token: 'USDC', amount: String(usdc) } })
   }
   setMid(coin: string, px: number) {
     this.mids[this.dexOf(coin)][coin] = String(px)
@@ -189,6 +191,8 @@ export class FakeHyperliquid {
         if (from) from.usdc -= v
         else x.spot.set('USDC', (x.spot.get('USDC') ?? 0) - v)
         if (lc(a.destination) === lc(HYPERCORE.relayDepository)) {
+          // as Hyperliquid reports it (read live 2026-12-08)
+          x.ledger.push({ time: this.now(), hash: toHex(x.ledger.length, { size: 32 }), delta: { type: 'send', user: lc(user), destination: lc(a.destination), sourceDex: a.sourceDex, destinationDex: a.destinationDex, token: 'USDC', amount: a.amount, usdcValue: a.amount, fee: '0.0', nativeTokenFee: '0.0', nonce: Number(a.nonce), feeToken: '' } })
           this.onRelayDeposit?.(user, Number(a.nonce), a.amount)
           return ok()
         }

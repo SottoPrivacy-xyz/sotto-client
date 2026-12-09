@@ -80,12 +80,39 @@ export interface ClientOptions {
   fetch?: typeof fetch
   /** extra headers (e.g. an API key of a self-hosted proxy). Never put user data here. */
   headers?: Record<string, string>
+  /**
+   * a read without a complete answer after this time fails (default: no limit). Not for submissions and the wait for an
+   * inclusion, which have limits of their own
+   */
+  timeoutMs?: number
+  /**
+   * relayer: a submission without a word that it was sent after this time fails (it may still be sent; default: no limit,
+   * except for calls with limits of their own)
+   */
+  answerMs?: number
 }
 
 /** page size of the indexer's /commitments and /nullifiers (fixed by the server) */
 export const INDEXER_PAGE = 1000
 
 const j = (v: unknown) => JSON.stringify(v, (_, x) => (typeof x === 'bigint' ? x.toString() : x))
+
+/** `ask`, or the error `late` after `ms`: the body of the answer counts too, and a custom fetch may ignore the signal */
+export async function bounded<T>(ask: (signal: AbortSignal) => Promise<T>, ms: number, late: string): Promise<T> {
+  const c = new AbortController()
+  let t: ReturnType<typeof setTimeout> | undefined
+  const end = new Promise<never>((_, no) => {
+    t = setTimeout(() => {
+      no(new Error(late))
+      c.abort()
+    }, ms)
+  })
+  try {
+    return await Promise.race([ask(c.signal), end])
+  } finally {
+    clearTimeout(t)
+  }
+}
 
 /** Indexer: serves every commitment, encrypted note and nullifier to everyone. It never learns which are yours. */
 export class IndexerClient {
@@ -94,9 +121,12 @@ export class IndexerClient {
   /** local copy of each pool's nullifier stream (downloaded once, then incrementally) */
   private nulls = new Map<string, { rows: IndexedNullifier[]; byValue: Map<string, IndexedNullifier> }>()
 
+  private readonly timeoutMs?: number
+
   constructor(readonly url: string, o: ClientOptions = {}) {
     this.f = o.fetch ?? ((...a: Parameters<typeof fetch>) => globalThis.fetch(...a))
     this.headers = o.headers ?? {}
+    this.timeoutMs = o.timeoutMs
   }
 
   async pools(): Promise<PoolInfo[]> {
@@ -125,6 +155,12 @@ export class IndexerClient {
       for (const c of r.commitments as IndexedCommitment[]) if (c.index === from + out.length) out.push(c)
       if (!r.complete) return out
     }
+  }
+
+  /** the leaves from index `from` to the end of its page (pages are aligned on the server); `complete`: more may follow */
+  async commitmentsPage(pool: string, from: number): Promise<{ rows: IndexedCommitment[]; complete: boolean }> {
+    const r = await this.get(`/v1/pools/${pool}/commitments?from=${Math.floor(from / INDEXER_PAGE) * INDEXER_PAGE}`)
+    return { rows: (r.commitments as IndexedCommitment[]).filter((c) => c.index >= from), complete: !!r.complete }
   }
 
   /** all nullifiers spent in `pool` from stream position `from` on */
@@ -197,6 +233,15 @@ export class IndexerClient {
     }
   }
 
+  /** take back a local mark that came from transaction `tx` (what the indexer served stays) */
+  unmarkSpentLocally(pool: string, nullifiers: string[], tx: string) {
+    const s = this.setOf(pool.toLowerCase())
+    for (const n of nullifiers) {
+      const r = s.byValue.get(n.toLowerCase())
+      if (r?.seq === -1 && r.tx === tx) s.byValue.delete(n.toLowerCase())
+    }
+  }
+
   /** mark nullifiers as spent locally right after our own transaction (before the indexer has seen it) */
   markSpentLocally(pool: string, nullifiers: string[], block = 0, tx?: string) {
     const k = pool.toLowerCase()
@@ -228,6 +273,22 @@ export class IndexerClient {
       const r = s.byValue.get(n.toLowerCase())
       return r ? { block: r.block, tx: r.tx ?? null } : null
     })
+  }
+
+  /**
+   * The transaction that spent the first spent one of `nullifiers` (as the indexer says: check its receipt), or null when
+   * none is spent. Rows restored from a device cache have no transaction: their page (the same for everyone) is read again.
+   */
+  async spentBy(pool: string, nullifiers: string[]): Promise<{ nullifier: string; tx: string | null } | null> {
+    await this.syncNullifiers(pool)
+    const s = this.setOf(pool.toLowerCase())
+    const hit = nullifiers.map((n) => s.byValue.get(n.toLowerCase())).find((r) => r !== undefined)
+    if (!hit) return null
+    if (!hit.tx && hit.seq >= 0) {
+      const r = await this.get(`/v1/pools/${pool}/nullifiers?from=${Math.floor(hit.seq / INDEXER_PAGE) * INDEXER_PAGE}`)
+      hit.tx = (r.nullifiers as IndexedNullifier[]).find((n) => n.nullifier.toLowerCase() === hit.nullifier.toLowerCase())?.tx
+    }
+    return { nullifier: hit.nullifier, tx: hit.tx ?? null }
   }
 
   /** Meme terminal: a page of New / Trending / Graduated (Montra), with Sotto pool + scanner verdict per token */
@@ -341,9 +402,12 @@ export class IndexerClient {
   }
 
   private async get(path: string) {
-    const r = await this.f(this.url + path, { headers: this.headers })
-    if (!r.ok) throw new Error(`indexer ${r.status}: ${await r.text()}`)
-    return r.json()
+    const ask = async (signal?: AbortSignal) => {
+      const r = await this.f(this.url + path, { headers: this.headers, ...(signal ? { signal } : {}) })
+      if (!r.ok) throw new Error(`indexer ${r.status}: ${await r.text()}`)
+      return r.json()
+    }
+    return this.timeoutMs ? bounded(ask, this.timeoutMs, `indexer: no answer in ${this.timeoutMs / 1000} s (timeout)`) : ask()
   }
 }
 
@@ -414,6 +478,8 @@ export interface RelayerSubmitted {
 
 /** a streamed submit silent this long after 'sent' falls back to the status long poll (the relayer says 'pending' at 30 s) */
 const STREAM_SILENCE_MS = 35_000
+/** a status long poll may take this much longer than it was asked to wait */
+const STATUS_GRACE_MS = 10_000
 
 /** what a relay submit answers: the old `{ hash }` (inclusion by long poll) or a RelayerSubmitted (streamed) */
 export interface SubmitAnswer {
@@ -424,8 +490,9 @@ export interface SubmitAnswer {
 }
 
 /** NDJSON objects from a fetch body (browsers, node >= 18, MV3 service workers: only ReadableStream + TextDecoder) */
-async function* ndjson(body: ReadableStream<Uint8Array>): AsyncGenerator<any> {
+async function* ndjson(body: ReadableStream<Uint8Array>, signal?: AbortSignal): AsyncGenerator<any> {
   const reader = body.getReader()
+  signal?.addEventListener('abort', () => void reader.cancel().catch(() => {}))
   const dec = new TextDecoder()
   let buf = ''
   try {
@@ -497,8 +564,12 @@ export class RelayerClient {
   private readonly f: typeof fetch
   private readonly headers: Record<string, string>
   private table?: { at: number; v: RelayerFeeTable }
+  private readonly timeoutMs?: number
+  private readonly answerMs?: number
 
   constructor(readonly url: string, o: ClientOptions = {}) {
+    this.timeoutMs = o.timeoutMs
+    this.answerMs = o.answerMs
     this.f = o.fetch ?? ((...a: Parameters<typeof fetch>) => globalThis.fetch(...a))
     this.headers = o.headers ?? {}
   }
@@ -558,14 +629,15 @@ export class RelayerClient {
    * the returned `inclusion()` resolves at inclusion from the same response (no second round trip for a status
    * poll). Errors before the send are thrown exactly like submitVault (HTTP status + JSON body, NOTES_COOLDOWN as
    * RelayerCooldownError). An older relayer answers plain JSON: then `inclusion()` is the long poll `wait()`.
+   * `timeoutMs`: give up when it has not said 'sent' by then (it may still send it); default: no limit.
    */
-  async submitVaultStream(args: VaultProofArgs, extData: VaultExtData, o: { gasDrop?: boolean } = {}): Promise<RelayerSubmitted> {
-    return this.postStream('/v1/vault/transact', o.gasDrop ? { proof: args, extData, gasDrop: true } : { proof: args, extData })
+  async submitVaultStream(args: VaultProofArgs, extData: VaultExtData, o: { gasDrop?: boolean; timeoutMs?: number } = {}): Promise<RelayerSubmitted> {
+    return this.postStream('/v1/vault/transact', o.gasDrop ? { proof: args, extData, gasDrop: true } : { proof: args, extData }, o.timeoutMs)
   }
 
   /** submitTicket with a streamed answer (see submitVaultStream) */
-  async submitTicketStream(args: VaultProofArgs, extData: VaultExtData, order: unknown, signature: `0x${string}`): Promise<RelayerSubmitted> {
-    return this.postStream('/v1/vault/ticket', { proof: args, extData, order, signature })
+  async submitTicketStream(args: VaultProofArgs, extData: VaultExtData, order: unknown, signature: `0x${string}`, o: { timeoutMs?: number } = {}): Promise<RelayerSubmitted> {
+    return this.postStream('/v1/vault/ticket', { proof: args, extData, order, signature }, o.timeoutMs)
   }
 
   /**
@@ -590,11 +662,18 @@ export class RelayerClient {
     return this.table && Date.now() - this.table.at < 15_000 ? this.table.v : undefined
   }
 
-  private async postStream(path: string, body: unknown): Promise<RelayerSubmitted> {
+  private async postStream(path: string, body: unknown, timeoutMs = this.answerMs): Promise<RelayerSubmitted> {
+    if (!timeoutMs) return this.openStream(path, body)
+    // the message must not read like a refusal: nobody knows whether it was sent
+    return bounded((signal) => this.openStream(path, body, signal), timeoutMs, `no answer: the submission got none within ${timeoutMs / 1000} s (timeout)`)
+  }
+
+  private async openStream(path: string, body: unknown, signal?: AbortSignal): Promise<RelayerSubmitted> {
     const r = await this.f(this.url + path + '?stream=1', {
       method: 'POST',
       headers: { 'content-type': RELAYER_POST_TYPE, accept: 'application/x-ndjson, application/json', ...this.headers },
       body: j(body),
+      ...(signal ? { signal } : {}),
     })
     if (!r.ok) throw await relayerError(r)
     const poll = (hash: string) => (timeoutMs = 180_000) => this.wait(hash, timeoutMs).then((s): RelayerInclusion => ({ ...s, via: 'poll' }))
@@ -603,7 +682,7 @@ export class RelayerClient {
       const v = (await r.json()) as { hash: `0x${string}`; gasDrop?: string }
       return { ...v, streamed: false, inclusion: poll(v.hash) }
     }
-    const events = ndjson(r.body)
+    const events = ndjson(r.body, signal)
     let sent: any
     try {
       for (;;) {
@@ -671,7 +750,9 @@ export class RelayerClient {
     while (Date.now() - t0 < timeoutMs) {
       const t1 = Date.now()
       // long poll first (answers at inclusion); a relayer without it answers at once, then this is a 100 ms poll
-      const s = await this.status(hash, Math.min(20_000, Math.max(1, timeoutMs - (t1 - t0))))
+      const ms = Math.min(20_000, Math.max(1, timeoutMs - (t1 - t0)))
+      // a status request that never ends must not outlast the time limit
+      const s = await bounded(() => this.status(hash, ms), ms + STATUS_GRACE_MS, 'relayer tx timeout')
       if (s.status !== 'pending') return s
       if (Date.now() - t1 < pollMs) await new Promise((r) => setTimeout(r, pollMs))
     }
@@ -724,9 +805,12 @@ export class RelayerClient {
   }
 
   private async get(path: string) {
-    const r = await this.f(this.url + path, { headers: this.headers })
-    if (!r.ok) throw new Error(`relayer ${r.status}: ${await r.text()}`)
-    return r.json()
+    const ask = async (signal?: AbortSignal) => {
+      const r = await this.f(this.url + path, { headers: this.headers, ...(signal ? { signal } : {}) })
+      if (!r.ok) throw new Error(`relayer ${r.status}: ${await r.text()}`)
+      return r.json()
+    }
+    return this.timeoutMs && !path.startsWith('/v1/status/') ? bounded(ask, this.timeoutMs, 'the relayer did not answer in time (timeout)') : ask()
   }
 
   private async post(path: string, body: unknown) {

@@ -9,6 +9,7 @@ import { buildPortfolio, priceBook } from '@sotto/wallet-core/portfolio'
 import { planHlSpotBuy } from '@sotto/wallet-core/hlSpot'
 import deployment from '../../../../packages/client/deployments/99901.json'
 import { applyAction, emptyProgress, rewardStatus } from '@sotto/wallet-core/rewards'
+import { addContact, contactKind, removeContact, renameContact, sortContacts, type Contact } from '@sotto/wallet-core/contacts'
 
 const D = deployment as Record<string, unknown>
 const params = new URLSearchParams(location.search)
@@ -114,6 +115,13 @@ const status = () => ({
   perps: { hlProxyUrl: 'https://hl.sottoprivacy.xyz', keeperUrl: 'https://bridge.sottoprivacy.xyz' }, prover: 'in-worker',
 })
 
+// the address book (shape checks only here; the background checks addresses with the client library)
+let contacts: Contact[] = fresh ? [] : [
+  { id: 'c1', name: 'Alice', address: PRIV, kind: 'private', addedAt: 1 },
+  { id: 'c2', name: 'Exchange deposit', address: '0x71C2a9E04b7F3e6A1c8D9e0F1a2B3c4D5e6F7b19', kind: 'public', addedAt: 2 },
+]
+const contactsSet = (l: Contact[]) => sortContacts((contacts = l))
+
 const delay = <T>(v: T, ms = 120) => new Promise<T>((r) => setTimeout(() => r(v), ms))
 const handlers: Record<string, (a: any) => unknown> = {
   status,
@@ -128,8 +136,23 @@ const handlers: Record<string, (a: any) => unknown> = {
     const t = cat.find((x) => String(x.address).toLowerCase() === String(a.tokenOut).toLowerCase())
     const pout = prices[String(a.tokenOut).toLowerCase()]?.usd ?? 1
     const out = (Number(a.amount) * pin * 0.997) / pout
-    return { amountIn: 0n, amountOut: BigInt(Math.floor(out * 1e6)) * 10n ** BigInt((t?.decimals ?? 18) - 6), route: 'KyberSwap' }
+    const amountOut = BigInt(Math.floor(out * 1e6)) * 10n ** BigInt((t?.decimals ?? 18) - 6)
+    const minOut = (amountOut * 97n) / 100n
+    const spent = BigInt(Math.round(Number(a.amount) * 1e6)) * 10n ** BigInt(Number(a.decimals ?? 18) - 6)
+    return { amountIn: spent, amountOut, minOut, route: 'KyberSwap', spent, limit: { amountIn: String(spent), minOut: String(minOut), feeToken: '0x5555555555555555555555555555555555555555', fee: String(5n * 10n ** 14n), merges: 0 } }
   },
+  // From: Public (wallet-core publicSwap.ts): no Sotto fee, an approval first for an ERC-20, gas in HYPE
+  publicSwapQuote: (a) => {
+    const price = (t: string) => prices[(t === 'native' ? String(cat.find((x) => x.symbol === 'WHYPE')?.address) : t).toLowerCase()]?.usd ?? 1
+    const t = cat.find((x) => String(x.address).toLowerCase() === String(a.tokenOut).toLowerCase())
+    const out = (Number(a.amount) * price(String(a.tokenIn))) / price(String(a.tokenOut))
+    const amountOut = BigInt(Math.floor(out * 1e6)) * 10n ** BigInt((t?.decimals ?? 18) - 6)
+    return {
+      kind: 'kyber', amountIn: '0', amountOut: String(amountOut), minOut: String((amountOut * 97n) / 100n), slippageBps: 300, route: 'KyberSwap (uniswap-v3)',
+      needsApproval: a.tokenIn !== 'native', balance: '0', nativeBalance: '0', gasCostWei: String(4n * 10n ** 14n), problem: null, quotedAt: Date.now(),
+    }
+  },
+  publicSwap: () => delay({ hash: HASH, approveHash: null, amountOut: '0', minOut: '0' }, 900),
   hlSpotPlan: (a) => planHlSpotBuy(perpsStatus as any, a.coin, Number(a.usd)),
   // the withdraw preview with the deposit checks (a deposit of 100 an hour ago; few depositors of anything but HYPE / USDC)
   exitPreview: (a) => {
@@ -155,6 +178,14 @@ const handlers: Record<string, (a: any) => unknown> = {
   },
   ordersCreate: () => ORDERS.open[0],
   sites: () => [{ origin: 'https://sottoprivacy.xyz', accounts: [PUB], grantedAt: now, connect: { balancesShared: true, session: null } }, { origin: 'https://app.montra.finance', accounts: [PUB], grantedAt: now }],
+  contactsList: () => sortContacts(contacts),
+  contactsAdd: (a) => {
+    const kind = contactKind(String(a.address ?? ''))
+    if (!kind) throw new Error('Not an address: use a private address (sotto1…) or a public one (0x…).')
+    return contactsSet(addContact(contacts, { id: `c${Date.now()}`, name: String(a.name ?? ''), address: String(a.address).trim(), kind, addedAt: Date.now() }))
+  },
+  contactsRename: (a) => contactsSet(renameContact(contacts, String(a.id), String(a.name ?? ''))),
+  contactsRemove: (a) => contactsSet(removeContact(contacts, String(a.id))),
   generate: () => 'abandon ability able about above absent absorb abstract absurd abuse access accident',
   // the optional points tab (build.ts --rewards): a wallet past station 2, a pool with nothing in it yet
   rewardsStatus: () => rewardStatus(([

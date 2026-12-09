@@ -4,10 +4,10 @@
  *   - input in an extension page (popup, side panel, tab, approval window): the page reports trusted pointer / key
  *     input while visible with the `userActive` UI call (throttled there);
  *   - approving or rejecting a request, and the value-moving actions the user starts from the popup;
- *   - on the official site (Sotto Connect, origin-gated in connect.ts): the value-moving requests the user clicked
+ *   - on the official site (Sotto Connect; index.ts asks only for official origins): the value-moving requests the user clicked
  *     (swap, ticket, prepared submit, perps orders and transfers, connect / session start).
  *
- * Never: a site's EIP-1193 calls (eth_chainId / eth_accounts polling, even eth_requestAccounts: the approval itself
+ * Never: any call of a third-party site, sotto_* included (the approval itself counts); a site's EIP-1193 calls (eth_chainId / eth_accounts polling, even eth_requestAccounts: the approval itself
  * counts), Sotto reads and quote watches, the popup's background refreshes (status, portfolio, quotes, warm), and the
  * extension pages' keep-alive port pings (an open side panel or tab must not keep the wallet unlocked).
  */
@@ -15,8 +15,8 @@
 /** UI calls that come from the user's own click in an extension page */
 export const UI_USER_ACTIONS: ReadonlySet<string> = new Set([
   'userActive', 'approvalResolve', 'approvalReject',
-  'sendPublic', 'sendPrivate', 'unshield', 'shield', 'swapPrivate', 'submitPrepared', 'buyFast', 'sellFast',
-  'bridgeSend', 'hlSpotBuy', 'addAccount', 'select', 'walletSelect', 'setSettings',
+  'sendPublic', 'sendPrivate', 'unshield', 'shield', 'swapPrivate', 'publicSwap', 'submitPrepared', 'buyFast', 'sellFast',
+  'bridgeSend', 'hlSpotBuy', 'unwrapWhype', 'addAccount', 'select', 'walletSelect', 'setSettings',
   'perpsOrder', 'perpsOrderConfirm', 'perpsClose', 'perpsCancel', 'perpsFund', 'perpsReturn',
   'ordersCreate', 'ordersCancel', 'ordersPause', 'ordersResume', 'ordersClear',
 ])

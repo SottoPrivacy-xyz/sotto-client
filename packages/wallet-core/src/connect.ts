@@ -4,7 +4,9 @@
  *
  * Pure logic over a `ConnectBackend` (approvals, encrypted storage, the private wallet and the perps service are
  * injected), unit-tested without Chrome like provider.ts. The site's params are never trusted:
- *  - only official origins (BRAND.officialDomains; http://localhost / 127.0.0.1 in dev builds only) reach these methods;
+ *  - only official origins (BRAND.officialDomains; http://localhost / 127.0.0.1 in dev builds only) reach these methods.
+ *    Any other https origin gets the dApp tier where the backend has one (the extension): seven methods with their own
+ *    code, grants and quotes (connectDapps.ts, connectDappTier.ts); no flow of this file runs for it;
  *  - amounts are parsed here; prices and routes are re-quoted by the wallet; FeeGuard, routeCheck, the perps sanity
  *    checks and the $5k cap run inside the SAME PrivateWallet / PerpsService calls the popup and terminal use (no second
  *    implementation of any trade);
@@ -14,14 +16,16 @@
  * Privacy: nothing here logs; balances and the perps account are returned only to an origin the user allowed to see
  * them ("Show my private balance on this site"); no request goes anywhere the existing flows do not already go.
  */
-import { formatUnits, getAddress, isAddress, parseUnits, type Address } from 'viem'
-import { HYPEREVM_SEND_DEFAULTS, Note, assetOf, randomField, type SottoKeys } from '@sotto/client'
+import { formatUnits, getAddress, isAddress, parseUnits, type Address, type Hex } from 'viem'
+import { HYPEREVM_SEND_DEFAULTS, Note, assetOf, randomField, type ExactSwapOptions, type SottoKeys, type RelayOptions, type SendOptions, type SpendFingerprints, type SpendOutcome, type SwapLimit } from '@sotto/client'
 import { ERR, ProviderRpcError, rpcError } from './errors'
 import { orderRequest } from './perpsActions'
 import { PERPS_PUBLIC_NOTE, type OrderRequest } from './perps'
 import { isSpotCoin } from './hlSpot'
 import { MAX_WATCHED_TOKENS, QuoteWatches, WATCH_TTL_MS, parseTag, type ActOptions, type ActionMark, type ActionTiming, type TradePath, type Watcher } from './speed'
 import { usdOrUndefined, type DoneAction } from './actions'
+import { DAPP_EVENTS, dappOriginAllowed } from './connectDapps'
+import { DappConnect } from './connectDappTier'
 
 export const CONNECT_VERSION = '1'
 export const SESSION_MAX_TTL_SEC = 8 * 3600
@@ -59,6 +63,8 @@ export interface ConnectGrant {
   balancesShared: boolean
   grantedAt: number
   lastUsed: number
+  /** a third-party site's grant (connectDapps.ts): never accepted on the official path, nor an official one there */
+  tier?: 'dapp'
 }
 export type ConnectGrants = Record<string, ConnectGrant>
 
@@ -73,16 +79,114 @@ export const HYPEREVM_PUBLIC_NOTE =
 export const HL_SPOT_PUBLIC_NOTE =
   'The one-time Hyperliquid account and its trades are public on Hyperliquid, and its funding visibly comes from the Sotto pool. It is not linked to your wallet.'
 
+/** a token in a third-party site's window: address and symbol as the WALLET read them */
+export interface DappTokenView {
+  address: Address
+  symbol: string
+  /** in the wallet's own token list of this network */
+  verified: boolean
+  /** not verified, but its symbol reads like this known one */
+  imitates?: string
+}
+/** the relayer fee in a third-party site's window; `visible`: paid in the token itself, so the transaction shows the token */
+export interface DappFeeView {
+  /** the most it can be (enforced), `merges` included */
+  amount: string
+  symbol: string
+  visible: boolean
+  /** own notes that are joined first, each in a transaction with a fee */
+  merges: number
+}
+
+/** a payment or swap of a third-party site, saved before it is handed to the relayer */
+export interface DappSpend {
+  id: string
+  at: number
+  origin: string
+  what: 'payment' | 'swap'
+  chainId: number
+  /** e.g. '25 USDC' */
+  amount: string
+  /** equal payments have the same key */
+  key: string
+  /** pending: handed to the relayer (or about to be), and nothing on chain says yet what became of it */
+  status: 'pending' | 'confirmed' | 'failed'
+  hash?: string
+  /** its end was not known when the site got its answer: an equal request points it out until the user confirmed one */
+  unclear?: true
+  /** the fingerprints of every proof that was handed out: the chain tells by them what became of it */
+  txs: { nullifiers: Hex[]; commitments: Hex[] }[]
+}
+
+/**
+ * an equal request of the same site before this one. 'paid': it went through. 'open': it may still go through; this one
+ * excludes it, so at most one does. 'other': the same from another account of the wallet, which this one cannot exclude
+ */
+export type DappRepeat = 'paid' | 'open' | 'other'
+
+/** the spends of one unlocked wallet, encrypted on this device; what `save` writes belongs to the account it was opened for */
+export interface DappBook {
+  /** `mine`: of that account (only its private wallet can look the outcome up) */
+  list(): (DappSpend & { mine: boolean })[]
+  /** resolves when it is on disk; fails when the wallet is locked */
+  save(x: DappSpend): Promise<void>
+}
+
+/**
+ * What the extension adds for third-party sites (absent: the wallet is official-only, like the in-site wallet).
+ * Only wallet-side facts: nothing here takes a value from the page except its origin and a token address to look up.
+ */
+export interface ConnectDapps {
+  /** on a phishing list */
+  blocked(origin: string): Promise<boolean>
+  /** fails when the token's decimals cannot be read (never a guess) */
+  token(chainId: number, token: Address): Promise<{ symbol: string; decimals: number; verified: boolean }>
+  /** symbols an unverified token must not pass for */
+  knownSymbols(chainId: number): string[]
+  /** the selected account's private address and its payment link (with the post-quantum key) */
+  address(): { address: string; link: string }
+  /** the site already sees a public account (EIP-1193): the windows say that the two would be linked */
+  seesAccount(origin: string): boolean
+  /** the records of the selected wallet and account (Activity shows them); later switches do not change where it writes */
+  book(): DappBook
+  /** tests: the pause between two looks at the chain */
+  wait?(ms: number): Promise<void>
+}
+
 export interface ConnectApprovalPayloads {
   sottoConnect: { chainId: number; network: string; publicAddress: string; wantBalances: boolean; reconnect: boolean }
   sottoSession: { chainId: number; network: string; kinds: SessionKind[]; maxSpendUsd: number; ttlSec: number }
   /** one trade: the worker builds the rows from checked values; the window renders them as text */
   sottoAction: { chainId: number; network: string; action: ConnectAction; title: string; rows: [string, string][]; note?: string }
+  // third-party sites (connectDappTier.ts). Amounts are exact decimal strings; `blocked`: shown, and Confirm stays off. What
+  // depends on the private balance (fee, repeat, blocked, a swap's amounts) comes when the window is open (approve's `rest`)
+  dappConnect: { chainId: number; network: string; seesAccount: boolean }
+  dappAddress: { chainId: number; network: string; address: string; seesAccount: boolean }
+  dappPayment: {
+    chainId: number; network: string; amount: string; token: DappTokenView; to: { address: string; name?: string }; fee?: DappFeeView
+    /** the site's own words */
+    label?: string
+    blocked?: string
+    repeat: DappRepeat[]
+  }
+  dappSwap: {
+    chainId: number; network: string
+    /** everything that can leave the balance of tokenIn: the swapped amount and, paid in the same token, the fee */
+    pay?: string; tokenIn: DappTokenView; tokenOut: DappTokenView; expected?: string; atLeast?: string; slippageBps: number
+    /** `inside`: part of `pay` */
+    fee?: DappFeeView & { inside: boolean }
+    blocked?: string
+    repeat: DappRepeat[]
+  }
 }
 export interface ConnectApprovalResults {
   sottoConnect: { balancesShared: boolean }
   sottoSession: true
   sottoAction: true
+  dappConnect: true
+  dappAddress: true
+  dappPayment: true
+  dappSwap: true
 }
 export type ConnectApprovalKind = keyof ConnectApprovalPayloads
 
@@ -102,16 +206,28 @@ export interface ConnectWallet {
   /**
    * `amountIn` (when given): what the swap really spends — rounded for privacy (privacy audit #3). `shared`: a display
    * quote (a panel's live quote, a price): the wallet may answer from its background quote stream of the same swap
-   * (one stream for every caller of that pair and amount); without it the quote is made now (the click path)
+   * (one stream for every caller of that pair and amount); without it the quote is made now (the click path). `exact`:
+   * for amountIn itself, not for what a trade of it would use. `slippageBps`: the numbers to show for a swap: `spent`
+   * (the most that leaves the balance), `minOut`, and the `limit` with which swap() and submitPrepared() keep to them
    */
-  quote(tokenIn: Address, tokenOut: Address, amountIn: bigint, o?: { shared?: boolean }): Promise<{ amountOut: bigint; route: string; amountIn?: bigint }>
+  quote(tokenIn: Address, tokenOut: Address, amountIn: bigint, o?: { shared?: boolean; exact?: boolean; slippageBps?: number }): Promise<{ amountOut: bigint; route: string; amountIn?: bigint; spent?: bigint; minOut?: bigint; limit?: SwapLimit }>
   /** notes for a deposit paid by ANOTHER wallet into this one (one-time keys, standard gas split) */
   prepareExternalDeposit?(token: Address, amount: bigint, from?: Address): Promise<{ method: 'shield' | 'shieldTwo'; vault: Address; notes: { amount: bigint; notePubkey: bigint; blinding: bigint; encryptedOutput: `0x${string}` }[] }>
   /** the amount a public exit / swap of `amount` really uses (rounded) and its privacy warnings */
   exitPreview?(token: Address, amount: bigint, kind: 'withdraw' | 'swap', recipient?: Address): Promise<{ amount: bigint; requested: bigint; rounded: boolean; leftover: bigint; warnings: { code: string; level: string; message: string }[] }>
   fee(token: Address, kind: 'swap'): Promise<bigint>
   /** results may carry the action's timing (speed.ts); `o.onMark` gets the action's marks as they happen */
-  swap(tokenIn: Address, tokenOut: Address, amountIn: bigint, o?: { slippageBps?: number } & ActOptions): Promise<{ hash: string; viaTicket: boolean; path?: TradePath } & ActionTiming>
+  swap(tokenIn: Address, tokenOut: Address, amountIn: bigint, o?: { slippageBps?: number; limit?: SwapLimit; minOutPer?: { out: bigint; per: bigint } } & ExactSwapOptions & ActOptions & RelayOptions): Promise<{ hash: string; viaTicket: boolean; path?: TradePath } & ActionTiming>
+  // third-party payments and swaps (connectDappTier.ts; wallets without them answer 4200 there)
+  sendTimed?(token: Address, to: string, amount: bigint, o?: ActOptions & SendOptions): Promise<{ hash: string } & ActionTiming>
+  /** the relayer fees of spending `amount`, merges included (client spendPreview) */
+  spendPreview?(token: Address, kind: 'transfer' | 'swap', amount: bigint): Promise<{ via: 'gas-note' | 'token'; fee: bigint; feeToken: Address; merges: number; short?: boolean }>
+  /** the public amount a swap of at most `amount` uses: a fresh random pick */
+  roundExit?(amount: bigint): bigint
+  /** what became of a transaction, read from the chain (client spendOutcome) */
+  spendOutcome?(a: SpendFingerprints & { hash?: Hex }): Promise<SpendOutcome>
+  /** a private address, payment link or @name -> the one address it means now, and a link that pays exactly that */
+  resolveRecipient?(to: string): Promise<{ address: string; link: string }>
   /** ticket -> prepared quick buy (quickSet) -> proof at the click; `path` says which ran */
   buyFast(token: Address, amountWhype: bigint, o?: ActOptions): Promise<{ hash: string; viaTicket: boolean; path?: TradePath; reproved?: boolean } & ActionTiming>
   sellFast(token: Address, fractionBps: number, o?: ActOptions): Promise<{ hash: string; viaTicket: boolean; path?: TradePath; reproved?: boolean } & ActionTiming>
@@ -124,7 +240,9 @@ export interface ConnectWallet {
   prepareSwap?(tokenIn: Address, tokenOut: Address, amountIn: bigint, o?: { slippageBps?: number }): ConnectPreparedInfo
   preparedInfo?(id: string): ConnectPreparedInfo | undefined
   preparedReady?(id: string): Promise<ConnectPreparedInfo>
-  submitPrepared?(id: string, o?: ActOptions & { kinds?: ('send' | 'withdraw' | 'swap')[] }): Promise<{ hash: string; reproved: boolean; amountIn: bigint; amountOut?: bigint } & ActionTiming>
+  /** preparedInfo once its quote is there (the proof may still run) */
+  preparedQuoted?(id: string): Promise<ConnectPreparedInfo | undefined>
+  submitPrepared?(id: string, o?: ActOptions & { kinds?: ('send' | 'withdraw' | 'swap')[]; limit?: SwapLimit }): Promise<{ hash: string; reproved: boolean; amountIn: bigint; amountOut?: bigint } & ActionTiming>
   cancelPrepared?(id: string): boolean
   // quick trades (prepared quick buy / sell of the token on screen; optional: older wallets answer 4200)
   quickSet?(token: Address, sel: { buy?: bigint | null; sellBps?: number | null; slippageBps?: number }): ConnectQuickStatus
@@ -161,6 +279,9 @@ export interface ConnectPreparedInfo {
   route?: string
   /** swaps: unix ms of the quote behind the prepared route */
   quotedAt?: number
+  /** swaps: what leaves the balance at most, and the limits that keep the swap to these numbers */
+  spent?: bigint
+  limit?: SwapLimit
   expiresAt: number
 }
 
@@ -172,15 +293,18 @@ export interface ConnectPerps {
   mids(dexes?: string[]): Promise<Record<string, string>>
   fundQuote(amountUsdc: string): Promise<{ id: string; newAccount: boolean; expiresAt: number; costs: Record<string, string> }>
   fund(quoteId: string): Promise<{ id: string; stage: string }>
-  order(r: OrderRequest): Promise<{ entry: any; coin: string; name: string }>
+  /** the one-time account in use, and how many other ones are open */
+  inUse?(): Promise<{ address: string; others: number } | null>
+  /** `account`, here and below: refused (code ACCOUNT_CHANGED) when another account is in use by then */
+  order(r: OrderRequest, account?: string): Promise<{ entry: any; coin: string; name: string }>
   /** spot orders with the spot-only checks (sells capped at the free balance); older services: order() */
-  spotOrder?(r: OrderRequest): Promise<{ entry: any; coin: string; name: string }>
+  spotOrder?(r: OrderRequest, account?: string): Promise<{ entry: any; coin: string; name: string }>
   /** the display name of a market ('@107' -> 'HYPE/USDC'), from the wallet's pinned market list */
   marketName?(coin: string): Promise<string | undefined>
   cancel(coin: string, oid: number): Promise<unknown>
-  closePosition(coin: string, size?: number): Promise<{ entry: any }>
-  returnFunds(o: { amount: string; timing?: 'now' | 'private' }): Promise<{ id: string; stage: string }>
-  endSession(o: { timing?: 'now' | 'private' }): Promise<{ job?: { id: string; stage: string } }>
+  closePosition(coin: string, size?: number, account?: string): Promise<{ entry: any }>
+  returnFunds(o: { amount: string; timing?: 'now' | 'private'; account?: string }): Promise<{ id: string; stage: string }>
+  endSession(o: { timing?: 'now' | 'private'; account?: string }): Promise<{ job?: { id: string; stage: string } }>
 }
 
 /** the subset of HyperEvmBridge (hyperEvm.ts) Sotto Connect calls: the same quote / send the popup's Swap uses */
@@ -213,11 +337,18 @@ export interface ConnectHyperEvm {
 export interface ConnectBackend {
   unlocked(): boolean
   /** opens the unlock window when locked; rejects with 4001 if the user closes it */
-  ensureUnlocked(origin: string): Promise<void>
+  ensureUnlocked(origin: string, gone?: AbortSignal): Promise<void>
   /** the grants inside the encrypted state (mutable; persisted by saveGrants); null while locked */
   grants(): ConnectGrants | null
   saveGrants(): Promise<void>
-  approve<K extends ConnectApprovalKind>(origin: string, kind: K, payload: ConnectApprovalPayloads[K]): Promise<ConnectApprovalResults[K]>
+  /**
+   * Third-party sites only: `gone`: the page went away; a window still open for it closes and the request fails at once,
+   * also while `rest` runs. `rest`: the whole payload; called once the window is open, and until it has answered the window
+   * shows `payload` and cannot be confirmed
+   */
+  approve<K extends ConnectApprovalKind>(
+    origin: string, kind: K, payload: ConnectApprovalPayloads[K], gone?: AbortSignal, rest?: () => Promise<ConnectApprovalPayloads[K]>,
+  ): Promise<ConnectApprovalResults[K]>
   /** the wallet's selected public account (shown to the site on connect) */
   publicAddress(): string
   /** also lets the site see that account through eth_accounts (it is shown in the connect window) */
@@ -250,6 +381,8 @@ export interface ConnectBackend {
    * and they need the wallet unlocked and the site connected with the private balance shared (like sotto_getBalances)
    */
   extraMethods?: Record<string, (origin: string, p: Record<string, unknown>) => Promise<unknown>>
+  /** opens the dApp tier to third-party sites; absent: only official origins are answered */
+  dapps?: ConnectDapps
 }
 
 // ------------------------------------------------------------------ origin gate
@@ -490,12 +623,30 @@ export class Sessions {
 
 // ------------------------------------------------------------------ errors
 
+/** the call handed something to the relayer that may still land (VaultWallet's OUTCOME_UNKNOWN; `repeat`: an EARLIER call did) */
+const mayLand = (e: unknown) => (e as { code?: unknown })?.code === 'OUTCOME_UNKNOWN' && (e as { repeat?: unknown }).repeat !== true
+/** Hyperliquid gave no readable answer: the order may have reached it (a plain "no" is an answer) */
+const noHlAnswer = (e: unknown) =>
+  /^hyperliquid exchange [25]\d\d|^unexpected response|fetch failed|failed to fetch|networkerror|timed? ?out|abort|econnreset|socket/i.test(String((e as Error)?.message ?? e)) &&
+  !((e as Error)?.name === 'HlActionError' && !/^unexpected response/.test((e as Error).message))
+
 /** any thrown value -> the spec's error codes (messages only: never a stack, never a key) */
 export function connectError(e: unknown): ProviderRpcError {
   if (e instanceof ProviderRpcError) return e
   const name = (e as any)?.name
   const msg = String((e as any)?.shortMessage ?? (e as Error)?.message ?? e).split('\n')[0].slice(0, 300)
   if (typeof (e as any)?.code === 'number' && [ERR.userRejected, ERR.unauthorized, ERR.disconnected].includes((e as any).code)) return rpcError((e as any).code, msg)
+  // first: whatever stopped the trade, a transaction the relayer has may still go through. Never "get a new quote": the
+  // site would trade a second time
+  if ((e as any)?.code === 'OUTCOME_UNKNOWN') {
+    const { refused, hash, retryAfter } = e as { refused?: unknown; hash?: unknown; retryAfter?: unknown }
+    return rpcError(ERR.outcomeUnknown, `${refused === true ? 'The relay service refused the transaction, but it' : 'The relay service gave no clear answer: the transaction'} may still go through. Check the private balance before trying again`,
+      { reason: 'OUTCOME_UNKNOWN', sent: 'unknown', refused: refused === true, ...(typeof hash === 'string' ? { hash } : {}), ...(Number(retryAfter) > 0 ? { retryAfter: Number(retryAfter) } : {}) })
+  }
+  if ((e as any)?.code === 'EARLIER_LANDED') {
+    const { hash } = e as { hash?: unknown }
+    return rpcError(ERR.outcomeUnknown, 'Your earlier try went through. No second one was made: do it again if you want another', { reason: 'EARLIER_LANDED', sent: false, ...(typeof hash === 'string' ? { hash } : {}) })
+  }
   // the relayer rests notes after a failed attempt (client RelayerCooldownError): say until when, so the site can show it
   if ((e as any)?.code === 'NOTES_COOLDOWN' && Number.isFinite(Number((e as any)?.retryAfter))) {
     return rpcError(ERR.serviceUnavailable, msg, { reason: 'NOTES_COOLDOWN', retryAfter: Number((e as any).retryAfter) })
@@ -505,6 +656,11 @@ export function connectError(e: unknown): ProviderRpcError {
   if ((e as any)?.code === 'FEE_TOKEN_VISIBLE' || /No free private HYPE for the relayer fee/i.test(msg)) return rpcError(ERR.invalidParams, msg, { reason: 'FEE_TOKEN_VISIBLE' })
   if (/hyperevm send: at least/i.test(msg)) return rpcError(ERR.invalidParams, msg, { reason: 'BELOW_MINIMUM', minAmount: HYPEREVM_MIN_USDC.toString() })
   if (/^Notional cap|NotionalCap/.test(msg) || name === 'NotionalCapError') return rpcError(ERR.limitExceeded, msg)
+  // the numbers shown do not hold any more and nothing was handed over (else OUTCOME_UNKNOWN above): the site asks for a new quote
+  if ((e as any)?.code === 'BEYOND_LEVEL') return rpcError(ERR.quoteExpired, 'The price moved beyond the minimum shown: get a new quote')
+  if ((e as any)?.code === 'SPEND_OVER_CAP') return rpcError(ERR.quoteExpired, 'The relayer fee changed since the quote: get a new quote')
+  // another tab switched the perps account: the page shows the new one first
+  if ((e as any)?.code === 'ACCOUNT_CHANGED') return rpcError(ERR.invalidParams, msg, { reason: 'ACCOUNT_CHANGED' })
   if (/quote expired|quote is outdated/i.test(msg)) return rpcError(ERR.quoteExpired, msg)
   if (/^Choose a standard amount|^Enter a valid|^bad |^choose /i.test(msg)) return rpcError(ERR.invalidParams, msg)
   if (/can take .* more \(cap/i.test(msg)) return rpcError(ERR.limitExceeded, msg)
@@ -562,7 +718,7 @@ export class Pricer {
     } else if (net.whype) {
       const q = await deps.wallet().quote(token, net.whype, amount, { shared: true })
       const w = await this.value(net, net.whype, q.amountOut, deps)
-      ppu = w / Number(amount) / (1 - Number(SWAP_FEE_BPS) / 10_000)
+      ppu = w / Number(q.amountIn ?? amount) / (1 - Number(SWAP_FEE_BPS) / 10_000)
     }
     if (!(ppu > 0) || !Number.isFinite(ppu)) throw rpcError(ERR.serviceUnavailable, 'No USD price for this token right now')
     this.put(net.chainId, token, ppu)
@@ -603,8 +759,10 @@ interface StoredQuote {
   tokenIn: Address
   tokenOut: Address
   amountIn: bigint
-  /** what the swap really spends (rounded for privacy); the fee and the session count use it */
+  /** "You pay": the most that leaves the balance (rounded for privacy, a relayer fee paid in the token included) */
   spent: bigint
+  /** what keeps the swap to these numbers (absent: an older wallet) */
+  limit?: SwapLimit
   slippageBps: number
   amountOut: bigint
   minOut: bigint
@@ -675,6 +833,11 @@ interface StoredPrepared {
   slippageBps: number
 }
 
+/** a site refreshes the quote it shows much more often than this */
+const TOLD_MS = 2 * 60_000
+const formKey = (x: Pick<StoredPrepared, 'origin' | 'chainId' | 'tokenIn' | 'tokenOut' | 'amountIn' | 'slippageBps'>) =>
+  [x.origin, x.chainId, x.tokenIn.toLowerCase(), x.tokenOut.toLowerCase(), x.amountIn, x.slippageBps].join('|')
+
 export const isSottoMethod = (m: unknown): m is string => typeof m === 'string' && m.startsWith('sotto_')
 
 export class SottoConnect {
@@ -686,6 +849,8 @@ export class SottoConnect {
   /** quote watches per origin (TTL: renewed by sotto_watchQuotes / sotto_warm) */
   readonly watches: QuoteWatches
   private readonly prepared = new Map<string, StoredPrepared>()
+  /** the limits of the last sotto_quote per site and swap form: what the site shows when a session opens no window */
+  private readonly told = new Map<string, { limit?: SwapLimit; at: number }>()
   /** quick-trade tokens per origin (`chainId:token`): renewed by sotto_warm, stopped with the origin */
   private readonly quick = new Map<string, Set<string>>()
   /** origin -> when it last prepared a deposit from another wallet (memory only; see takeDepositPrepared) */
@@ -693,9 +858,13 @@ export class SottoConnect {
   /** HyperEVM quotes shown to a site (memory only, single use): the send must name one of these */
   private readonly hyperEvmQuotes = new Map<string, StoredHyperEvmQuote>()
 
+  /** third-party sites; null where the backend does not open them (the in-site wallet) */
+  private readonly dapps: DappConnect | null
+
   constructor(private readonly b: ConnectBackend, private readonly gate: { officialDomains: readonly string[]; dev: boolean }) {
     this.now = b.now ?? Date.now
-    this.sessions = new Sessions(this.now, (origin, s) => b.emit(origin, 'sotto_sessionChanged', s))
+    this.dapps = b.dapps ? new DappConnect(b, b.dapps, this.now, () => this.balancesChanged()) : null
+    this.sessions = new Sessions(this.now, (origin, s) => this.emit(origin, 'sotto_sessionChanged', s))
     this.pricer = new Pricer(this.now)
     this.watches = new QuoteWatches(this.now)
   }
@@ -704,15 +873,33 @@ export class SottoConnect {
     return connectOriginAllowed(origin, this.gate)
   }
 
+  /** a third-party origin of the dApp tier (never an official one) */
+  isDapp(origin: string) {
+    return !!this.dapps && !this.allowed(origin) && dappOriginAllowed(origin, this.gate)
+  }
+
+  /** every event leaves through here: an origin that is not official gets the ones in DAPP_EVENTS only, without data */
+  private emit(origin: string, event: string, data: unknown) {
+    if (this.allowed(origin)) this.b.emit(origin, event, data)
+    else if (DAPP_EVENTS.has(event) && this.isDapp(origin)) this.b.emit(origin, event, null)
+  }
+
+  /** the origin's OFFICIAL grant (a dApp grant gives nothing here) */
+  private officialGrant(origin: string): ConnectGrant | undefined {
+    const g = this.b.grants()?.[origin]
+    return g && g.tier === undefined ? g : undefined
+  }
+
   // ---------------------------------------------------------------- lifecycle hooks (background/index.ts)
 
   /** the wallet locked (auto-lock, OS lock, manual): every session ends, connected official sites hear `sotto_locked` */
   onLock(origins: Iterable<string>) {
     this.sessions.endAll()
     this.quotes.clear()
+    this.told.clear()
     this.hyperEvmQuotes.clear()
     this.walletsDropped()
-    for (const o of origins) if (this.allowed(o)) this.b.emit(o, 'sotto_locked', null)
+    for (const o of origins) if (this.allowed(o)) this.emit(o, 'sotto_locked', null)
   }
 
   /**
@@ -720,10 +907,22 @@ export class SottoConnect {
    * prepared proofs went with them, so forget them here without calling the old wallets
    */
   walletsDropped() {
+    this.dapps?.dropped()
     this.hyperEvmQuotes.clear()
     this.watches.clear()
     this.prepared.clear()
+    this.told.clear()
     this.quick.clear()
+  }
+
+  /** third-party payments whose outcome was unknown: looked up on chain (Activity, start of the wallet) */
+  async settleSpends(chainId: number) {
+    await this.dapps?.settle(chainId)
+  }
+
+  /** another wallet is selected: its own list of connected sites */
+  walletSwitched() {
+    this.dapps?.forgetSites()
   }
 
   /** the user is away (chrome.idle): sessions end, the wallet stays unlocked */
@@ -733,11 +932,11 @@ export class SottoConnect {
 
   /** sites that may see balances hear that the private balance changed (no payload) */
   balancesChanged() {
-    for (const [o, g] of Object.entries(this.b.grants() ?? {})) if (g.balancesShared) this.b.emit(o, 'sotto_balancesChanged', null)
+    for (const [o, g] of Object.entries(this.b.grants() ?? {})) if (g.balancesShared && g.tier === undefined) this.emit(o, 'sotto_balancesChanged', null)
   }
 
   perpsChanged() {
-    for (const [o, g] of Object.entries(this.b.grants() ?? {})) if (g.balancesShared) this.b.emit(o, 'sotto_perpsChanged', null)
+    for (const [o, g] of Object.entries(this.b.grants() ?? {})) if (g.balancesShared && g.tier === undefined) this.emit(o, 'sotto_perpsChanged', null)
   }
 
   /** for the Sites tab: grants + sessions */
@@ -749,6 +948,7 @@ export class SottoConnect {
   async setBalancesShared(origin: string, shared: boolean) {
     const g = this.b.grants()?.[origin]
     if (!g) throw new Error('This site is not connected')
+    if (g.tier !== undefined) throw new Error('Only the official Sotto site can see the private balance')
     g.balancesShared = shared
     await this.b.saveGrants()
   }
@@ -757,22 +957,27 @@ export class SottoConnect {
   async revoke(origin: string) {
     this.sessions.end(origin)
     for (const [id, q] of this.quotes) if (q.origin === origin) this.quotes.delete(id)
+    for (const k of this.told.keys()) if (k.startsWith(`${origin}|`)) this.told.delete(k)
     for (const [id, q] of this.hyperEvmQuotes) if (q.origin === origin) this.hyperEvmQuotes.delete(id)
     this.watches.unwatch(origin)
     this.stopQuick(origin)
     for (const x of [...this.prepared.values()]) if (x.origin === origin) this.dropPrepared(x)
+    this.dapps?.revoked(origin)
     const g = this.b.grants()
     if (g && g[origin]) {
+      const dapp = g[origin].tier === 'dapp'
       delete g[origin]
       await this.b.saveGrants()
+      if (dapp) this.emit(origin, 'sotto_disconnected', null)
     }
   }
 
   // ---------------------------------------------------------------- router
 
-  async handle(origin: string, req: { method: unknown; params?: unknown }): Promise<unknown> {
+  async handle(origin: string, req: { method: unknown; params?: unknown }, gone?: AbortSignal): Promise<unknown> {
     const method = req.method
     if (!isSottoMethod(method)) throw rpcError(ERR.unsupportedMethod, 'not a Sotto method')
+    if (this.isDapp(origin)) return this.dapps!.handle(origin, method, req.params, gone)
     if (!this.allowed(origin)) throw rpcError(ERR.unauthorized, 'Sotto Connect is available only on the official Sotto site')
     if (!SOTTO_METHODS.has(method) && !this.extra(method)) throw rpcError(ERR.unsupportedMethod, `Method ${method} is not supported`)
     const p = paramsObject(req.params)
@@ -795,7 +1000,7 @@ export class SottoConnect {
     if (!this.b.unlocked()) throw rpcError(ERR.disconnected, 'The Sotto wallet is locked')
     switch (method) {
       case 'sotto_disconnect': {
-        const had = !!this.b.grants()?.[origin]
+        const had = !!this.officialGrant(origin)
         await this.revoke(origin)
         if (had) await this.b.revokeAccounts(origin)
         return true
@@ -873,7 +1078,7 @@ export class SottoConnect {
   /** connected + unlocked, else 4900 / 4100 */
   private grant(origin: string): ConnectGrant {
     if (!this.b.unlocked()) throw rpcError(ERR.disconnected, 'The Sotto wallet is locked')
-    const g = this.b.grants()?.[origin]
+    const g = this.officialGrant(origin)
     if (!g) throw rpcError(ERR.unauthorized, 'Not connected: call sotto_connect first')
     g.lastUsed = this.now()
     return g
@@ -970,7 +1175,7 @@ export class SottoConnect {
       await this.b.ensureUnlocked(origin)
       const grants = this.b.grants()
       if (!grants) throw rpcError(ERR.disconnected, 'The Sotto wallet is locked')
-      const had = grants[origin]
+      const had = this.officialGrant(origin)
       const address = this.b.publicAddress()
       if (!had || (want && !had.balancesShared)) {
         const net = await this.b.network(origin)
@@ -978,7 +1183,7 @@ export class SottoConnect {
         const now = this.b.grants()
         if (!now) throw rpcError(ERR.disconnected, 'The Sotto wallet is locked')
         const t = this.now()
-        now[origin] = { balancesShared: !!r.balancesShared, grantedAt: now[origin]?.grantedAt ?? t, lastUsed: t }
+        now[origin] = { balancesShared: !!r.balancesShared, grantedAt: this.officialGrant(origin)?.grantedAt ?? t, lastUsed: t }
         await this.b.saveGrants()
         await this.b.grantAccount(origin, address)
         this.done(origin, { kind: 'connect' })
@@ -1000,7 +1205,7 @@ export class SottoConnect {
    */
   private async state(origin: string) {
     if (!this.b.unlocked()) return { locked: true, connected: false, balancesShared: false, session: null }
-    const g = this.b.grants()?.[origin]
+    const g = this.officialGrant(origin)
     const caps = g ? await this.capabilities(origin, g).catch(() => null) : null
     return {
       locked: false, connected: !!g, balancesShared: !!g?.balancesShared, session: g ? this.sessions.get(origin) : null,
@@ -1092,14 +1297,26 @@ export class SottoConnect {
   private async quote(origin: string, net: ConnectNetwork, tokenIn: Address, tokenOut: Address, amountIn: bigint, slippageBps: number, shared = false): Promise<StoredQuote> {
     if (eq(tokenIn, tokenOut)) invalid('tokenIn and tokenOut must differ')
     const w = this.wallet(net.chainId)
-    const q = await w.quote(tokenIn, tokenOut, amountIn, shared ? { shared: true } : undefined)
+    const q = await w.quote(tokenIn, tokenOut, amountIn, { slippageBps, ...(shared ? { shared: true } : {}) })
     if (q.amountOut <= 0n) throw rpcError(ERR.serviceUnavailable, 'No route for this pair', { reason: 'NO_ROUTE' })
-    const usd = await this.value(net, tokenIn, amountIn).catch(() => undefined)
+    const spent = q.spent ?? q.amountIn ?? amountIn
+    const usd = await this.value(net, tokenIn, spent > amountIn ? spent : amountIn).catch(() => undefined)
     const sq: StoredQuote = {
-      id: crypto.randomUUID(), origin, chainId: net.chainId, tokenIn, tokenOut, amountIn, spent: q.amountIn ?? amountIn, slippageBps, amountOut: q.amountOut,
-      minOut: (q.amountOut * BigInt(10_000 - slippageBps)) / 10_000n, route: q.route, usd, expiresAt: this.now() + QUOTE_TTL_MS,
+      id: crypto.randomUUID(), origin, chainId: net.chainId, tokenIn, tokenOut, amountIn, spent, slippageBps, amountOut: q.amountOut,
+      minOut: q.minOut ?? (q.amountOut * BigInt(10_000 - slippageBps)) / 10_000n, route: q.route, usd, expiresAt: this.now() + QUOTE_TTL_MS,
+      ...(q.limit ? { limit: q.limit } : {}),
     }
     return sq
+  }
+
+  /** the expected output of `q` now, for exactly what it swaps */
+  private requote(w: ConnectWallet, q: StoredQuote) {
+    return q.limit ? w.quote(q.tokenIn, q.tokenOut, q.limit.amountIn, { exact: true }) : w.quote(q.tokenIn, q.tokenOut, q.amountIn)
+  }
+
+  /** the part of "You pay" that is a relayer fee (none: a private HYPE note pays it) */
+  private feeIncluded(q: StoredQuote): bigint {
+    return q.limit ? q.spent - q.limit.amountIn : 0n
   }
 
   private keep(q: StoredQuote) {
@@ -1107,6 +1324,16 @@ export class SottoConnect {
     const mine = [...this.quotes.values()].filter((x) => x.origin === q.origin)
     if (mine.length >= MAX_QUOTES_PER_ORIGIN) this.quotes.delete(mine[0].id)
     this.quotes.set(q.id, q)
+    this.told.delete(formKey(q))
+    this.told.set(formKey(q), { limit: q.limit, at: this.now() })
+    if (this.told.size > 64) this.told.delete(this.told.keys().next().value as string)
+  }
+
+  /** a trade ended with an error: its share of the session limit comes back only when nothing of it can land any more */
+  private ended(r: Reservation | null, e: unknown) {
+    if (mayLand(e)) r?.commit()
+    else r?.release()
+    if (mayLand(e) || (e as { code?: unknown })?.code === 'EARLIER_LANDED') this.balancesChanged()
   }
 
   private async publicQuote(origin: string, p: Record<string, unknown>) {
@@ -1115,12 +1342,14 @@ export class SottoConnect {
     // a panel's live quote: from the wallet's background quote stream of this swap when it has one (shared with the
     // quick trade's watch and every other panel on the pair); sotto_swap re-quotes at the click either way
     const q = await this.quote(origin, net, parseToken(p.tokenIn, 'tokenIn'), parseToken(p.tokenOut, 'tokenOut'), parseAmount(p.amountIn, 'amountIn'), parseSlippage(p.slippageBps), true)
-    // the relayer fee the swap will pay (WHYPE gas note), through the wallet's FeeGuard cap
-    const gasFee = net.whype ? await this.wallet(net.chainId).fee(net.whype, 'swap') : undefined
+    // the most the swap pays the relayer from a private HYPE note (the limit it keeps to); else the fee is in amountIn.
+    // Not known yet: the fee itself, or why there is none
+    const gasFee = net.whype && !this.feeIncluded(q) ? q.limit?.cap.fee || (await this.wallet(net.chainId).fee(net.whype, 'swap')) : undefined
+    const merges = q.limit?.cap.merges ?? 0
     this.keep(q)
     return {
-      quoteId: q.id, amountIn: q.spent.toString(), amountOut: q.amountOut.toString(), minOut: q.minOut.toString(), feeAmount: ((q.spent * SWAP_FEE_BPS) / 10_000n).toString(),
-      ...(gasFee !== undefined ? { gasFee: gasFee.toString() } : {}), route: q.route, expiresAt: q.expiresAt,
+      quoteId: q.id, amountIn: q.spent.toString(), amountOut: q.amountOut.toString(), minOut: q.minOut.toString(), feeAmount: (((q.limit?.amountIn ?? q.spent) * SWAP_FEE_BPS) / 10_000n).toString(),
+      ...(gasFee !== undefined ? { gasFee: gasFee.toString() } : {}), ...(merges ? { transactions: merges + 1 } : {}), route: q.route, expiresAt: q.expiresAt,
       ...(q.usd !== undefined ? { usd: Math.round(q.usd * 100) / 100 } : {}),
     }
   }
@@ -1135,8 +1364,12 @@ export class SottoConnect {
       const x = this.quotes.get(p.quoteId)
       if (!x || x.origin !== origin || x.chainId !== net.chainId || x.expiresAt <= this.now()) throw rpcError(ERR.quoteExpired, 'The quote expired: get a new one')
       this.quotes.delete(x.id) // single use
+      // quoted before the wallet knew its notes or the fee: numbers without a fee are no limit to confirm
+      if (x.limit && !x.limit.cap.fee && (await this.quote(origin, net, x.tokenIn, x.tokenOut, x.amountIn, x.slippageBps)).limit?.cap.fee) {
+        throw rpcError(ERR.quoteExpired, 'The relayer fee is known now: get a new quote')
+      }
       // re-quote: the stored numbers came from an earlier moment; the price may have moved since
-      const fresh = await this.wallet(net.chainId).quote(x.tokenIn, x.tokenOut, x.amountIn)
+      const fresh = await this.requote(this.wallet(net.chainId), x)
       if (fresh.amountOut < x.minOut) throw rpcError(ERR.quoteExpired, 'The price moved beyond the quote\'s slippage: get a new quote', { amountOut: fresh.amountOut.toString(), minOut: x.minOut.toString() })
       q = { ...x, amountOut: fresh.amountOut, route: fresh.route }
     } else {
@@ -1145,13 +1378,13 @@ export class SottoConnect {
     const w = this.wallet(net.chainId)
     const r = await this.authorizeSwap(origin, net, w, q)
     try {
-      const res = await this.b.run(() => w.swap(q.tokenIn, q.tokenOut, q.amountIn, { slippageBps: q.slippageBps, onMark: this.marks(origin, tag) }))
+      const res = await this.b.run(() => w.swap(q.tokenIn, q.tokenOut, q.amountIn, { slippageBps: q.slippageBps, onMark: this.marks(origin, tag), ...(q.limit ? { limit: q.limit } : {}) }))
       r?.commit()
       this.balancesChanged()
       this.done(origin, async () => ({ kind: 'swap', usd: q.usd ?? (await this.usdValue(origin, q.tokenIn, q.spent)) }))
       return { hash: res.hash, status: 'included', viaTicket: res.viaTicket, ...pathOf(res), expectedOut: q.amountOut.toString(), ...timingOf(res) }
     } catch (e) {
-      r?.release()
+      this.ended(r, e)
       throw e
     }
   }
@@ -1169,6 +1402,8 @@ export class SottoConnect {
       r = this.sessions.reserve(origin, 'swap', q.usd)
     } else {
       const [ti, to] = await Promise.all([this.b.tokenInfo(net.chainId, q.tokenIn), this.b.tokenInfo(net.chainId, q.tokenOut)])
+      const fee = this.feeIncluded(q)
+      const cap = q.limit?.cap
       const shownAt = this.now()
       await this.b.approve(origin, 'sottoAction', {
         chainId: net.chainId, network: net.name, action: 'swap', title: 'Private swap',
@@ -1177,7 +1412,8 @@ export class SottoConnect {
           ['You get (expected)', `${formatUnits(q.amountOut, to.decimals)} ${to.symbol}`],
           ['At least', `${formatUnits(q.minOut, to.decimals)} ${to.symbol} (slippage ${(q.slippageBps / 100).toFixed(2)} %)`],
           ['Route', q.route],
-          ['Swap fee', '0.3 % (included above) + relayer gas'],
+          ['Swap fee', fee ? `0.3 % and a relayer fee of up to ${formatUnits(fee, ti.decimals)} ${ti.symbol} (both included above)` : `0.3 % (included above)${!cap ? ' + relayer gas' : cap.fee ? ` and a relayer fee of up to ${formatUnits(cap.fee, 18)} HYPE from your private HYPE` : ''}`],
+          ...(cap?.merges ? [['Transactions', `up to ${cap.merges + 1}: parts of your balance are joined first`] as [string, string]] : []),
           ...(q.usd !== undefined ? [['Value', `≈ ${usd2(q.usd)}`] as [string, string]] : []),
         ],
         note: 'From your private balance, through the vault. The result stays in your private balance.',
@@ -1187,7 +1423,7 @@ export class SottoConnect {
       // minimum and the relayer simulates before sending, so a price that moved past it can only make the swap fail
       // before it is sent, never fill below the minimum
       if (this.now() - shownAt >= REQUOTE_AFTER_MS) {
-        const now = await w.quote(q.tokenIn, q.tokenOut, q.amountIn)
+        const now = await this.requote(w, q)
         if (now.amountOut < q.minOut) throw rpcError(ERR.quoteExpired, 'The price moved while the window was open: get a new quote', { amountOut: now.amountOut.toString(), minOut: q.minOut.toString() })
       }
     }
@@ -1196,7 +1432,7 @@ export class SottoConnect {
 
   /** the `sotto_progress` sink of one action: marks go to the origin that started it, with its tag */
   private marks(origin: string, tag: string | undefined) {
-    return (m: ActionMark) => this.b.emit(origin, 'sotto_progress', tag ? { tag, ...m } : m)
+    return (m: ActionMark) => this.emit(origin, 'sotto_progress', tag ? { tag, ...m } : m)
   }
 
   // ---------------------------------------------------------------- tickets (session only)
@@ -1232,7 +1468,7 @@ export class SottoConnect {
         this.done(origin, { kind: 'memeBuy', usd })
         return { hash: res.hash, status: 'included', viaTicket: res.viaTicket, ...pathOf(res), ms: this.now() - t0, ...timingOf(res) }
       } catch (e) {
-        r.release()
+        this.ended(r, e)
         throw e
       }
     }
@@ -1264,7 +1500,7 @@ export class SottoConnect {
       if (before) this.done(origin, async () => ({ kind: 'memeSell', usd: await this.usdValue(origin, token, ((await before) * BigInt(bps)) / 10_000n) }))
       return { hash: res.hash, status: 'included', viaTicket: res.viaTicket, ...pathOf(res), ms: this.now() - t0, ...timingOf(res) }
     } catch (e) {
-      r.release()
+      this.ended(r, e)
       throw e
     }
   }
@@ -1359,10 +1595,14 @@ export class SottoConnect {
 
   private preparedOut(sp: StoredPrepared, x: ConnectPreparedInfo) {
     return {
-      id: sp.id, kind: 'swap' as const, state: x.state, amountIn: x.amountIn.toString(), expiresAt: x.expiresAt,
+      id: sp.id, kind: 'swap' as const, state: x.state, amountIn: (x.spent ?? x.amountIn).toString(), expiresAt: x.expiresAt,
       ...(x.amountOut !== undefined ? { amountOut: x.amountOut.toString(), minOut: (x.minOut ?? (x.amountOut * BigInt(10_000 - sp.slippageBps)) / 10_000n).toString() } : {}),
       ...(x.route ? { route: x.route } : {}),
     }
+  }
+
+  private async preparedNumbers(w: ConnectWallet, id: string) {
+    return w.preparedQuoted ? w.preparedQuoted(id) : w.preparedInfo?.(id)
   }
 
   private dropPrepared(sp: StoredPrepared) {
@@ -1402,11 +1642,11 @@ export class SottoConnect {
     const ready = (w.preparedReady ? w.preparedReady(sp.id) : Promise.resolve(info)).then(
       (x) => {
         const out = this.preparedOut(sp, x)
-        if (live()) this.b.emit(origin, 'sotto_prepared', out)
+        if (live()) this.emit(origin, 'sotto_prepared', out)
         return out
       },
       (e) => {
-        if (live()) this.b.emit(origin, 'sotto_prepared', { id: sp.id, kind: 'swap', state: 'failed', error: connectError(e).message })
+        if (live()) this.emit(origin, 'sotto_prepared', { id: sp.id, kind: 'swap', state: 'failed', error: connectError(e).message })
         throw e
       },
     )
@@ -1418,9 +1658,10 @@ export class SottoConnect {
 
   /**
    * sotto_submitPrepared { id, tag? }: relay a prepared swap. Exactly sotto_swap's approval rule: inside a session that
-   * covers swaps its USD cap is reserved (no window); otherwise the same approval window (rows from a fresh quote, and
-   * afterwards the "at least" must still hold) BEFORE anything is relayed. The proof is re-made transparently when it
-   * became invalid (`reproved: true`). An unknown / used / expired id is 5002 (prepare again, or use sotto_swap).
+   * covers swaps its USD cap is reserved (no window) and the limits are the last sotto_quote of this form, else the
+   * prepared numbers; otherwise the same approval window (the numbers of the proof, and afterwards the "at least" must
+   * still hold) BEFORE anything is relayed. The proof is re-made transparently, within the same limits, when it became
+   * invalid (`reproved: true`). An unknown / used / expired id is 5002 (prepare again, or use sotto_swap).
    */
   private async submitPrepared(origin: string, p: Record<string, unknown>) {
     this.grant(origin)
@@ -1439,26 +1680,32 @@ export class SottoConnect {
       if (!w.submitPrepared) throw rpcError(ERR.unsupportedMethod, 'This wallet cannot submit prepared swaps')
       if (this.sessions.get(origin)?.kinds.includes('swap')) {
         // inside a session: no quote on the click path; the prepared router order carries its own minimum
-        const info = w.preparedInfo?.(sp.id)
+        const info = await this.preparedNumbers(w, sp.id)
         const out = info?.amountOut ?? 0n
+        const told = this.told.get(formKey(sp))
+        const limit = (told && this.now() - told.at <= TOLD_MS ? told.limit : undefined) ?? info?.limit
+        const spent = info?.spent ?? info?.amountIn ?? sp.amountIn
         q = {
-          id: sp.id, origin, chainId: net.chainId, tokenIn: sp.tokenIn, tokenOut: sp.tokenOut, amountIn: sp.amountIn, spent: info?.amountIn ?? sp.amountIn,
-          slippageBps: sp.slippageBps, amountOut: out, minOut: (out * BigInt(10_000 - sp.slippageBps)) / 10_000n, route: '',
+          id: sp.id, origin, chainId: net.chainId, tokenIn: sp.tokenIn, tokenOut: sp.tokenOut, amountIn: sp.amountIn, spent,
+          slippageBps: sp.slippageBps, amountOut: out, minOut: (out * BigInt(10_000 - sp.slippageBps)) / 10_000n, route: '', ...(limit ? { limit } : {}),
           // I-7: the cap counts what really leaves the notes (the prepared amount after rounding can be the larger one)
-          usd: await this.value(net, sp.tokenIn, info?.amountIn !== undefined && info.amountIn > sp.amountIn ? info.amountIn : sp.amountIn).catch(() => undefined),
+          usd: await this.value(net, sp.tokenIn, spent > sp.amountIn ? spent : sp.amountIn).catch(() => undefined),
           expiresAt: info?.expiresAt ?? this.now(),
         }
       } else {
         // the confirm sheet's rows from the prepared swap itself when its quote is fresh (no quote between "Swap
         // privately" and the sheet): what it spends, its expected output, the minimum ITS PROOF enforces, its route.
-        // Older than PREPARED_QUOTE_MAX_AGE_MS (or not ready): quoted again, as before.
-        const info = w.preparedInfo?.(sp.id)
-        const fresh = info?.state === 'ready' && info.amountOut !== undefined && info.minOut !== undefined && info.quotedAt !== undefined &&
+        // Older than PREPARED_QUOTE_MAX_AGE_MS: only the expected output is quoted again (the proof keeps its amount and
+        // minimum), unless the price fell below that minimum or there is no proof: then all of it.
+        const info = await this.preparedNumbers(w, sp.id)
+        const fresh = (info?.state === 'ready' || (info?.state === 'preparing' && !!info.limit)) && info.amountOut !== undefined && info.minOut !== undefined && info.quotedAt !== undefined &&
           this.now() - info.quotedAt <= PREPARED_QUOTE_MAX_AGE_MS
-        q = fresh
+        const old = !fresh && info?.limit && info.spent !== undefined && ['ready', 'preparing'].includes(info.state) ? info.limit : undefined
+        const now = old && (await w.quote(sp.tokenIn, sp.tokenOut, old.amountIn, { exact: true }))
+        q = fresh || (old && now && now.amountOut >= old.minOut)
           ? {
-              id: sp.id, origin, chainId: net.chainId, tokenIn: sp.tokenIn, tokenOut: sp.tokenOut, amountIn: sp.amountIn, spent: info!.amountIn,
-              slippageBps: sp.slippageBps, amountOut: info!.amountOut!, minOut: info!.minOut!, route: info!.route ?? '',
+              id: sp.id, origin, chainId: net.chainId, tokenIn: sp.tokenIn, tokenOut: sp.tokenOut, amountIn: sp.amountIn, spent: info!.spent ?? info!.amountIn,
+              slippageBps: sp.slippageBps, amountOut: now?.amountOut ?? info!.amountOut!, minOut: info!.minOut!, route: info!.route ?? '', ...(info!.limit ? { limit: info!.limit } : {}),
               usd: this.pricer.cached(net.chainId, sp.tokenIn) !== undefined ? await this.value(net, sp.tokenIn, sp.amountIn).catch(() => undefined) : undefined,
               expiresAt: info!.expiresAt,
             }
@@ -1472,7 +1719,7 @@ export class SottoConnect {
       throw e
     }
     try {
-      const res = await this.b.run(() => w.submitPrepared!(sp.id, { kinds: ['swap'], onMark: this.marks(origin, tag) }))
+      const res = await this.b.run(() => w.submitPrepared!(sp.id, { kinds: ['swap'], onMark: this.marks(origin, tag), ...(q.limit ? { limit: q.limit } : {}) }))
       r?.commit()
       this.balancesChanged()
       this.done(origin, async () => ({ kind: 'swap', usd: q.usd ?? (await this.usdValue(origin, sp.tokenIn, res.amountIn)) }))
@@ -1481,7 +1728,7 @@ export class SottoConnect {
         expectedOut: (res.amountOut ?? q.amountOut).toString(), amountIn: res.amountIn.toString(), ...timingOf(res),
       }
     } catch (e) {
-      r?.release()
+      this.ended(r, e)
       throw e
     }
   }
@@ -1788,6 +2035,26 @@ export class SottoConnect {
     return null
   }
 
+  /**
+   * The one-time account an order, a close or a return is for: the one the page shows (`account`), else the one in use now.
+   * Another tab can switch at any time, also while the window is open: it is shown there, and the perps service refuses when
+   * another one is in use by then. Only a page that sees the account may name one: for any other, the answer would tell
+   * whether an address is the user's.
+   */
+  private async perpsTarget(origin: string, p: Record<string, unknown>, s: ConnectPerps): Promise<{ account?: string; others: number; rows: [string, string][] }> {
+    if (p.account !== undefined) {
+      this.sharedGrant(origin)
+      if (typeof p.account !== 'string' || !isAddress(p.account, { strict: false })) invalid('account must be the account sotto_perpsState returned')
+    }
+    const now = await s.inUse?.()
+    if (p.account !== undefined && now && !eq(now.address, p.account as string)) {
+      this.perpsChanged()
+      throw rpcError(ERR.invalidParams, 'Another one-time account is in use now. Nothing was done: look at the account shown, then try again.', { reason: 'ACCOUNT_CHANGED' })
+    }
+    const account = (p.account as string | undefined) ?? now?.address
+    return { others: now?.others ?? 0, ...(account ? { account, rows: [['One-time account', account]] } : { rows: [] }) }
+  }
+
   private async afterPerps<T>(r: Reservation | null, fn: () => Promise<T>): Promise<T> {
     try {
       const x = await this.b.run(fn)
@@ -1795,7 +2062,13 @@ export class SottoConnect {
       this.perpsChanged()
       return x
     } catch (e) {
-      r?.release()
+      if (noHlAnswer(e)) {
+        r?.commit()
+        this.perpsChanged()
+      } else {
+        this.ended(r, e)
+        if ((e as { code?: unknown })?.code === 'ACCOUNT_CHANGED') this.perpsChanged()
+      }
       throw e
     }
   }
@@ -1830,7 +2103,8 @@ export class SottoConnect {
     const { req, sizeUsd, leverage, spot } = parsePerpsOrder(p)
     const net = await this.b.network(origin)
     const s = this.perps(net.chainId)
-    if (spot) return this.spotOrder(origin, net, s, req, sizeUsd)
+    const to = await this.perpsTarget(origin, p, s)
+    if (spot) return this.spotOrder(origin, net, s, req, sizeUsd, to)
     // spend = margin the order commits (reduce-only orders commit none); the $5k notional cap is the trader's own check
     const margin = req.reduceOnly ? 0 : sizeUsd / leverage
     const r = await this.authorizePerps(origin, net, margin, 'perpsOrder', 'Perps order', [
@@ -1842,8 +2116,9 @@ export class SottoConnect {
       ...(req.tp ? [['Take profit', req.tp] as [string, string]] : []),
       ...(req.sl ? [['Stop loss', req.sl] as [string, string]] : []),
       ...(req.reduceOnly ? [['Reduce only', 'yes'] as [string, string]] : []),
+      ...to.rows,
     ], 'Placed from your one-time Hyperliquid account (cap $5,000 notional per account).')
-    const placed = await this.afterPerps(r, () => s.order(req))
+    const placed = await this.afterPerps(r, () => s.order(req, to.account))
     const out = orderResult(placed.entry)
     if (out.status === 'filled' || out.status === 'resting' || out.status === 'waiting') this.done(origin, { kind: req.reduceOnly ? 'perpsClose' : 'perpsOpen' })
     return out
@@ -1853,7 +2128,7 @@ export class SottoConnect {
    * A Hyperliquid spot order from the same one-time account (hlSpot.ts). Session spend: a buy's USD; a sell spends
    * nothing new. The approval names the pair as the wallet's own market list does (`@107` -> HYPE/USDC).
    */
-  private async spotOrder(origin: string, net: ConnectNetwork, s: ConnectPerps, req: OrderRequest, sizeUsd: number) {
+  private async spotOrder(origin: string, net: ConnectNetwork, s: ConnectPerps, req: OrderRequest, sizeUsd: number, to: { account?: string; rows: [string, string][] }) {
     const name = (await s.marketName?.(req.coin).catch(() => undefined)) ?? req.coin
     const base = name.includes('/') ? name.split('/')[0] : name
     const size = req.sizeIn === 'coin' ? `${req.size} ${base} (≈ ${usd2(sizeUsd)})` : usd2(sizeUsd)
@@ -1862,8 +2137,9 @@ export class SottoConnect {
       ['Side', req.side === 'buy' ? 'Buy' : 'Sell'],
       ['Type', req.type === 'limit' ? `Limit at ${req.price}` : 'Market (at most 5% from the mid)'],
       ['Size', size],
+      ...to.rows,
     ], `Placed from your one-time Hyperliquid account (cap $5,000 per account). A buy uses USDC moved from its perps balance. ${HL_SPOT_PUBLIC_NOTE}`)
-    const placed = await this.afterPerps(r, () => (s.spotOrder ? s.spotOrder(req) : s.order(req)))
+    const placed = await this.afterPerps(r, () => (s.spotOrder ? s.spotOrder(req, to.account) : s.order(req, to.account)))
     const out = orderResult(placed.entry)
     if (out.status === 'filled' || out.status === 'resting' || out.status === 'waiting') this.done(origin, { kind: 'perpsOpen' })
     return out
@@ -1896,6 +2172,7 @@ export class SottoConnect {
     const sizeUsd = p.sizeUsd === undefined ? undefined : parseUsd(p.sizeUsd, 'sizeUsd', 1_000_000)
     const net = await this.b.network(origin)
     const s = this.perps(net.chainId)
+    const to = await this.perpsTarget(origin, p, s)
     let size: number | undefined
     if (sizeUsd !== undefined) {
       const dex = coin.includes(':') ? coin.slice(0, coin.indexOf(':')) : ''
@@ -1903,8 +2180,8 @@ export class SottoConnect {
       if (!(mid > 0)) throw rpcError(ERR.serviceUnavailable, `No price for ${coin}`)
       size = sizeUsd / mid
     }
-    const r = await this.authorizePerps(origin, net, 0, 'perpsClose', 'Close perps position', [['Market', coin], ['Size', sizeUsd === undefined ? 'the whole position' : usd2(sizeUsd)]])
-    const placed = await this.afterPerps(r, () => s.closePosition(coin, size))
+    const r = await this.authorizePerps(origin, net, 0, 'perpsClose', 'Close perps position', [['Market', coin], ['Size', sizeUsd === undefined ? 'the whole position' : usd2(sizeUsd)], ...to.rows])
+    const placed = await this.afterPerps(r, () => s.closePosition(coin, size, to.account))
     const o = orderResult(placed.entry)
     if (o.status === 'filled' || o.status === 'resting' || o.status === 'waiting') this.done(origin, { kind: 'perpsClose' })
     return { status: o.status, ...(o.avgPx !== undefined ? { avgPx: o.avgPx } : {}) }
@@ -1919,21 +2196,23 @@ export class SottoConnect {
     const amount = all ? undefined : parseUsd(p.amountUsd, 'amountUsd', 1_000_000)
     const net = await this.b.network(origin)
     const s = this.perps(net.chainId)
+    const to = await this.perpsTarget(origin, p, s)
     // always a window: money leaves Hyperliquid
     await this.b.approve(origin, 'sottoAction', {
       chainId: net.chainId, network: net.name, action: 'perpsWithdraw', title: all ? 'Close everything and return to your private balance' : 'Return USDC to your private balance',
       rows: [
         ['Amount', all ? 'everything (closes all positions and orders first)' : `${amount} USDC`],
         ['Timing', timing === 'now' ? 'now' : 'private: at a random time in the next 5-60 min'],
+        ...to.rows,
       ],
-      note: all ? 'Ends the perps session: the next funding uses a new one-time account.' : undefined,
+      note: !all ? undefined : to.others ? 'Ends the perps session of this account. Your other open one-time account is used next: this does not close it.' : 'Ends the perps session: the next funding uses a new one-time account.',
     })
     const job = await this.afterPerps(null, async () => {
       if (all) {
-        const r = await s.endSession({ timing })
+        const r = await s.endSession({ timing, ...(to.account ? { account: to.account } : {}) })
         return r.job ?? null
       }
-      return s.returnFunds({ amount: String(amount), timing })
+      return s.returnFunds({ amount: String(amount), timing, ...(to.account ? { account: to.account } : {}) })
     })
     return job ? { jobId: job.id, status: job.stage } : { jobId: null, status: 'nothing-to-return' }
   }

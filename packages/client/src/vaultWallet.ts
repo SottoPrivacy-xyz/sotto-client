@@ -46,14 +46,14 @@
  */
 import { decodeEventLog, encodeFunctionData, getAddress, isAddressEqual, keccak256, concat, parseAbi, toBytes, type Address, type Hex, type PublicClient, type WalletClient, type LocalAccount } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
-import { SottoKeys, decodePaymentLink, isAddressString, withPqPubkey, NAMES_UNAVAILABLE, type ShieldedAddress } from './keys'
+import { SottoKeys, decodePaymentLink, encodeAddress, isAddressString, withPqPubkey, NAMES_UNAVAILABLE, type ShieldedAddress } from './keys'
 import { PRODUCT_TAG } from './domains'
 import { Note } from './note'
 import { VaultTreeCache } from './tree'
 import { SyncCache } from './syncCache'
 import { buildVaultTransaction, assetOf, vaultProver, type VaultArtifacts } from './vaultTx'
 import { IndexerClient, RelayerClient, isRelayerCooldown, type ClientOptions, type IndexedCommitment, type RelayerStatus, type StreamUpdate, type SubmitAnswer, type TokenInfo, type VaultKind } from './clients'
-import { OpTimeline, retryReasonOf, type MarkEvent, type OpLike, type Timed } from './timeline'
+import { OpTimeline, retryReasonOf, type EarlierSpend, type MarkEvent, type OpLike, type Timed } from './timeline'
 import { QuoteBook, type QuoteBookEntry, type QuoteBookOptions } from './quoteBook'
 import { coalescingFetch } from './quoteCache'
 import { PriceGuard, type PriceGuardOptions } from './priceGuard'
@@ -72,6 +72,7 @@ import {
   type PrivacyConfig, type PrivacyWarning, type DepositRecord,
 } from './privacy'
 import { WITHDRAW_LABEL } from './branding'
+import { OpenActions, proofKey, STORE_WAIT, unusable, type ActionId, type ActionRecord, type OpenAction, type ProofEnd } from './openActions'
 import { EncryptedStore, MemoryStore, PrivacyQueue, loadJson, saveJson, type KVStore, type ScheduledItem, type Executor } from './scheduler'
 import { TicketDesk, type TicketDeskOptions, type TicketTrade } from './ticketDesk'
 import { TICKET_SIZES, ticketSizedNote } from './tickets'
@@ -79,6 +80,13 @@ import { QuickTrades, type QuickPrepared, type QuickTradeOptions } from './quick
 import { VAULT_GAS } from './relayFees'
 import { FeeGuard, trustedRelayer, isRelayGuardError, type FeeCapOptions } from './relayGuard'
 import { assertRouteRecipient, deploymentRouters } from './routeCheck'
+import { storeLockName, within, withStoreLock } from './storeMutex'
+
+/** something an action reads or writes in the store before its hand-over: when the store does not answer, nothing is sent */
+const answered = <T>(p: Promise<T>): Promise<T> =>
+  within(p, STORE_WAIT.ms).catch((e) => {
+    throw e?.waited ? unusable(e) : e
+  })
 
 const LAUNCHPAD_ABI = parseAbi([
   'function quoteExactIn(address token, bool buy, uint256 amountIn) view returns (uint256)',
@@ -154,7 +162,7 @@ export interface LocalHistoryEntry {
   tokenOut?: Address
 }
 
-export interface WithdrawOptions {
+export interface WithdrawOptions extends RelayOptions {
   /** account index of the fresh address (default: the next unused one) */
   freshIndex?: number
   /**
@@ -188,9 +196,22 @@ const registryV2Abi = parseAbi([
 ])
 const whypeAbi = parseAbi(['function deposit() payable'])
 const eventsAbi = [...vaultAbi, ...vaultExitsAbi]
+/** do these logs of a receipt show that the vault took every one of `nullifiers`? */
+const spendsAll = (logs: readonly unknown[], vault: string, nullifiers: readonly string[]) => {
+  const seen = new Set<string>()
+  for (const l of logs as { address: string; data: Hex; topics: [Hex, ...Hex[]] }[]) {
+    if (l.address.toLowerCase() !== vault.toLowerCase()) continue
+    try {
+      const e = decodeEventLog({ abi: eventsAbi, data: l.data, topics: l.topics }) as any
+      if (e.eventName === 'NewNullifier') seen.add(String(e.args.nullifier).toLowerCase())
+    } catch {}
+  }
+  return nullifiers.every((n) => seen.has(n.toLowerCase()))
+}
 const ZERO = '0x0000000000000000000000000000000000000000' as Address
 const SECP256K1_N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n
 const bytesToHex32 = (b: Uint8Array) => ('0x' + Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('')) as Hex
+const overCap = (why: string) => Object.assign(new Error(`more than what was confirmed: ${why}. Nothing was sent.`), { code: 'SPEND_OVER_CAP' })
 const isStaleRoot = (e: unknown) => /invalid merkle root/i.test((e as Error)?.message ?? '')
 const MAX_PROOF_ATTEMPTS = 3
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
@@ -226,6 +247,101 @@ interface BuiltSpend {
   fee: bigint
   /** leaves of the tree the proof's root was built on */
   leaves: number
+}
+
+/** the public fingerprints of one private transaction (they are on chain once it lands) */
+export interface SpendFingerprints {
+  nullifiers: Hex[]
+  commitments: Hex[]
+  /**
+   * a ticket: the hash of the order's output ciphertext, which is on chain with it. All orders of one ticket share the
+   * proof, so the other two cannot tell which of them was executed. Keep it with them
+   */
+  order?: Hex
+}
+
+/** what one user action hands to the relayer (SottoVaultWallet.onRelay), once per submission, right before it */
+export interface RelayedSpend {
+  /** the action's id (timeline.ts); none for upkeep such as merges */
+  op?: string
+  /** nullifiers of the wallet's own notes in it: whatever hash a relayer names, only a transaction with them is this one */
+  nullifiers: Hex[]
+  /** a swap: what the wallet's own quote said it brings */
+  quotedOut?: bigint
+}
+
+export type SpendOutcome = { status: 'landed'; hash: Hex; blockNumber?: number } | { status: 'dead' } | { status: 'open' }
+
+export interface SendOptions {
+  /**
+   * awaited when the proof is ready and BEFORE anything is submitted, once per submitted proof (again when a stale proof
+   * is made anew): store the fingerprints to learn later what became of it (spendOutcome). Throwing calls the send off.
+   */
+  beforeRelay?: (a: SpendFingerprints) => Promise<void>
+  /** awaited right before a merge of own notes that this call needs first is submitted. Throwing calls the whole call off */
+  mayRelay?: () => Promise<void>
+  /**
+   * earlier transactions of the SAME payment that may still land: this one spends at least one note of every one of them,
+   * so that the chain accepts at most one of them all (the proofs this call itself submits always count as well).
+   * EARLIER_NOTES_BUSY when that is not possible right now (no other one is made). An entry is the nullifiers of one, or the
+   * fingerprints `beforeRelay` gave: then the wallet looks itself, leaves out the ones that can never land any more, and
+   * returns the hash of one that did land instead of sending.
+   */
+  conflictWith?: readonly (readonly Hex[] | SpendFingerprints)[]
+  /**
+   * with `beforeRelay`: stop waiting when the relayer has not said within this time that it sent the transaction (default
+   * 60 s). It may still send it. Without `beforeRelay` there is no limit
+   */
+  answerMs?: number
+  /** refuse (FEE_TOKEN_VISIBLE) instead of paying the relayer fee in the token, which would reveal it */
+  noVisibleFee?: boolean
+  /** upkeep, not a user's action: proofs of clicks go first, no gas note is taken back from a prepared transaction */
+  background?: boolean
+  /** refuse (SPEND_OVER_CAP) to pay more than this; see SpendCap */
+  cap?: SpendCap
+  /**
+   * when the user asked for this action (unix ms, default: now). Give the time of the first try to every further try of one
+   * call: when another tab made the same action since then, this one is not sent (MADE_ELSEWHERE)
+   */
+  since?: number
+}
+
+/** a call whose transactions are put on record, or that continues an earlier one (send, withdraw, swap, buyFast, sellFast) */
+export type RelayOptions = Pick<SendOptions, 'beforeRelay' | 'mayRelay' | 'conflictWith' | 'answerMs' | 'since'>
+
+/** the relayer fees a confirm window showed (spendPreview), all transactions of the call together */
+export interface SpendCap {
+  feeToken: Address
+  fee: bigint
+  /** at most this many merges of own notes first */
+  merges: number
+  /** made from the cached fee table a moment ago: no request for a new one at the click */
+  cached?: boolean
+}
+/** what a swap of at most a typed amount does (swapPlan) */
+export interface SwapPlan {
+  /** the public amount that is swapped (rounded) */
+  amountIn: bigint
+  /** the most that leaves the balance of tokenIn: amountIn, and the relayer fee when tokenIn pays it */
+  spent: bigint
+  cap: SpendCap
+}
+/** the numbers the user was shown: the swap is made within them or not at all (SPEND_OVER_CAP, BEYOND_LEVEL) */
+export interface SwapLimit extends Pick<SwapPlan, 'amountIn' | 'cap'> {
+  minOut: bigint
+}
+const exactly = (l: SwapLimit) => ({ exactIn: true, minOutPer: { out: l.minOut, per: l.amountIn }, cap: l.cap })
+/** the relayer fee may rise by this much between the numbers shown and the proof */
+const feeRoom = (fee: bigint) => (fee * 120n) / 100n
+
+/** a swap of exactly the amount a confirm window showed */
+export interface ExactSwapOptions extends Pick<SendOptions, 'noVisibleFee' | 'cap'> {
+  /**
+   * amountIn is swapped as it is (the caller rounded it: roundExitAmount) and the fee is paid on top of it
+   */
+  exactIn?: boolean
+  /** the amount the user asked for, when amountIn was made from it: the same one again is the same swap, whatever the fee */
+  typed?: bigint
 }
 
 /** a send / withdrawal result with its timeline (sendTimed, withdrawTimed, prepared submits) */
@@ -276,6 +392,8 @@ export interface Prepared<R> {
   readonly route?: string
   /** swaps: unix ms of the quote the route came from */
   readonly quotedAt?: number
+  /** swaps prepared with `plan`: the amounts and fees the proof keeps to */
+  readonly plan?: SwapPlan
   /** unix ms: after this the reservation ends and submit() prepares again (normal path, `reproved: true`) */
   expiresAt: number
   readonly state: PreparedState
@@ -292,15 +410,16 @@ export interface Prepared<R> {
    * relay it (click). No proof at the click unless the prepared one became invalid (inputs spent, root too old, fee
    * changed, swap deadline near or a better quote, relayer rejected it before sending): then it runs the normal
    * method once, transparently, and reports `reproved: true`. Rejects after cancel() or a second submit().
+   * `limit` (swaps): a proof outside it is not relayed; the one made instead keeps to it. `since`: see SendOptions.
    */
-  submit(): Promise<R & { reproved: boolean; retryReason?: string }>
+  submit(limit?: SwapLimit, o?: Pick<SendOptions, 'since'>): Promise<R & { reproved: boolean; retryReason?: string }>
   /** release the reserved notes; submit() afterwards rejects */
   cancel(): void
 }
 
 /** a Prepared whose submit continues an action that already started (fast trades: the click's own timeline) */
 type PreparedInternal<R> = Prepared<R> & {
-  submitWith(op: OpTimeline): Promise<R & { reproved: boolean; retryReason?: string }>
+  submitWith(op: OpTimeline, limit?: SwapLimit): Promise<R & { reproved: boolean; retryReason?: string }>
   /** the proved spend once ready (internal: persisted quick swaps) */
   readonly built?: BuiltSpend
   /** a quick swap restored from the device: false until a fresh quote confirmed its quote still holds */
@@ -367,6 +486,28 @@ const isPreSendRejection = (e: unknown) =>
   !isRelayerCooldown(e) && !isRelayGuardError(e) && /relayer 4\d\d|simulat|revert|merkle root|nullifier|fee|already being relayed/i.test((e as Error)?.message ?? '')
 /** a refusal about the input NOTES (in flight elsewhere, spent by another device): a retry must use other notes */
 const isNoteRefusal = (e: unknown) => /already being relayed|already spent|nullifier/i.test((e as Error)?.message ?? '')
+const sendId = (token: Address, to: ShieldedAddress, amount: bigint): ActionId => ({ kind: 'send', token, with: encodeAddress(to), amounts: [amount] })
+const swapId = (tokenIn: Address, tokenOut: Address, ...amounts: (bigint | undefined)[]): ActionId => ({ kind: 'swap', token: tokenIn, with: tokenOut, amounts: amounts.filter((a) => a !== undefined) })
+/** how long a transaction the relayer called included is taken for one when the own RPC does not know it */
+const CLAIM_MS = 30_000
+/** does a proof with these nullifiers spend a note of every earlier one? Then at most one of them can land */
+const excludesAll = (nullifiers: readonly string[], earlier: readonly EarlierSpend[]) => {
+  const mine = new Set(nullifiers.map((n) => n.toLowerCase()))
+  return earlier.every((e) => e.nullifiers.some((n) => mine.has(n.toLowerCase())))
+}
+/** did the relayer say no before it sent anything? A 5xx, a broken connection or a timeout says nothing about that */
+const isRefusal = (e: unknown) => {
+  const msg = String((e as Error)?.message ?? e)
+  return isRelayerCooldown(e) || /^relayer 4\d\d:/.test(msg) || /^relayer: /.test(msg)
+}
+/** the same action was tried before, with an error, and that try is on chain */
+const isEarlierLanded = (e: unknown) => (e as { code?: unknown })?.code === 'EARLIER_LANDED'
+/** an earlier transaction of the action is on chain: the action is done */
+class LandedEarlier extends Error {
+  constructor(readonly hash: Hex, readonly blockNumber?: number) {
+    super('an earlier transaction of this action landed')
+  }
+}
 /** the relayer's simulation found an input already spent on-chain (another device of the same seed spent it) */
 const isSpentRefusal = (e: unknown) => /already spent/i.test((e as Error)?.message ?? '')
 /**
@@ -410,12 +551,30 @@ export function ticketOutcomeUnknown(op: Pick<OpTimeline, 'timeline' | 'hash'>, 
   if (/\breverted\b/i.test(msg)) return null // the order reverted as a whole: nothing was spent
   // a refusal: a 4xx answer, or an explicit error in the relayer's stream before 'sent' ("relayer: ..."). A 5xx (a
   // gateway 502 / 504 in front of the relayer) says nothing about whether it sent: unknown (review round 3 R2)
-  const refused = isRelayerCooldown(e) || /^relayer 4\d\d:/.test(msg) || /^relayer: /.test(msg)
-  if (refused && !op.hash) return null // the relayer answered with a refusal before sending anything
+  if (isRefusal(e) && !op.hash) return null // the relayer answered with a refusal before sending anything
   return Object.assign(
     new Error(`the ticket order reached the relayer and its outcome is unknown${op.hash ? ` (${op.hash})` : ''}: check the transaction / balance before trading again (${msg.slice(0, 160)})`),
     { code: 'OUTCOME_UNKNOWN', ...(op.hash ? { hash: op.hash } : {}), cause: e },
   )
+}
+
+/**
+ * What an action throws when it ends while something it handed to the relayer may still land, whatever stopped it (a
+ * refusal, a lost answer, the price, the fee cap). The message never repeats the one of `cause`.
+ */
+export interface OutcomeUnknownError extends Error {
+  code: 'OUTCOME_UNKNOWN'
+  /** what may still land */
+  open: SpendFingerprints[]
+  /** true: the relayer refused every one of them, false: the answer to at least one was lost */
+  refused: boolean
+  /** this call handed over nothing: `open` is from an earlier try of the same action */
+  repeat?: true
+  /** the transaction, when it is known */
+  hash?: Hex
+  /** unix seconds: the relayer refuses its notes until then (it reverted on chain), so the same action fails until then */
+  retryAfter?: number
+  cause: unknown
 }
 
 export class SottoVaultWallet {
@@ -432,6 +591,7 @@ export class SottoVaultWallet {
   readonly queue: PrivacyQueue
   onProgress?: (p: VaultProgress) => void
   onPrivacy?: (w: PrivacyWarning) => void
+  private readonly openActions: OpenActions
   /** executors for custom scheduled kinds (e.g. 'fund' for alias / perp funding) */
   readonly executors: Record<string, Executor> = {}
 
@@ -491,8 +651,8 @@ export class SottoVaultWallet {
     /** how long to wait for the own RPC's receipt of a relayed transaction before leaving it to the indexer (default 20 s) */
     receiptTimeoutMs?: number
     /**
-     * cross-context lock for fresh-index allocation (several tabs / workers on one store): the site wallet passes a Web
-     * Lock `sotto-fresh-<wallet>`; every allocation and every "submitting" mark runs inside it
+     * cross-context lock for everything that changes the fresh indexes (several tabs / workers on one store): the site wallet
+     * passes a Web Lock `sotto-fresh-<wallet>`. Default: the lock of this store and account (storeMutex), in every tab
      */
     freshLock?: <T>(fn: () => Promise<T>) => Promise<T>
     /**
@@ -539,9 +699,11 @@ export class SottoVaultWallet {
     this.store = enc
     this.syncCache = new SyncCache(enc, o.deployment.vault)
     this.queue = new PrivacyQueue(this.store)
+    this.openActions = new OpenActions(this.store, enc.scope)
+    this.listLock = (key) => storeLockName(key, enc.scope, enc)
     this.relayers = o.relayers ?? []
     this.receiptTimeoutMs = o.receiptTimeoutMs ?? 20_000
-    this.crossFreshLock = o.freshLock
+    this.crossFresh = o.freshLock ?? ((fn) => withStoreLock(this.listLock('fresh'), fn))
     this.quoteProxyUrl = o.quoteProxyUrl || undefined
     // identical quote GETs at the same moment (KyberSwap routes, Montra lookups) share one request (quoteCache.ts)
     const qf = o.transport?.fetch
@@ -576,7 +738,7 @@ export class SottoVaultWallet {
       // notes reserved by a prepared transaction are not offered to ticket upkeep
       allNotes: () => this.allNotes().then((r) => ({ ...r, notes: this.free(r.notes) })),
       fee: (token, kind) => this.fee(token, kind),
-      relaySubmit: (submit, commitments, nullifiers, op) => this.relayCore(submit, commitments, nullifiers, op),
+      relaySubmit: (submit, commitments, nullifiers, op, proof) => this.relayCore(submit, commitments, nullifiers, op, proof),
       tree: (leaves) => this.treeCache.treeFor(leaves),
       quotes: this.quotes,
       splitNote: (note, first) => this.splitNote(note, first),
@@ -636,6 +798,8 @@ export class SottoVaultWallet {
   private prepOwners = new Map<string, Set<string>>()
   /** notes the relayer just refused as in flight / spent (another device, a lagging view): avoided for a minute */
   private suspect = new Map<string, number>()
+  /** told of everything right before it is handed to the relayer (the public SDK binds receipts to its trades with it); throwing calls it off */
+  onRelay?: (e: RelayedSpend) => void
 
   /** prepared transactions by owner: a user's action may take back a WHYPE gas note a background preparation holds */
   private prepCancel = new Map<string, () => void>()
@@ -814,7 +978,11 @@ export class SottoVaultWallet {
    */
   localNotes(token: Address): Note[] {
     const a = assetOf(token)
-    const mine = [...this.owned.values()].filter((n) => n.asset === a && !this.pending.has(n.commitment.toString()))
+    return this.localUnspent((n) => n.asset === a)
+  }
+
+  private localUnspent(which: (n: Note) => boolean = () => true): Note[] {
+    const mine = [...this.owned.values()].filter((n) => which(n) && !this.pending.has(n.commitment.toString()))
     const spent = this.indexer.spentLocal(this.vault, mine.map((n) => toHex(n.nullifier)))
     return mine.filter((_, i) => !spent[i])
   }
@@ -977,6 +1145,7 @@ export class SottoVaultWallet {
     if (o.cached && this.syncing) await this.restore()
     if (!(o.cached && this.syncing && this.rows.length)) await this.sync()
     await this.scan()
+    if (this.claimed.size) void this.checkClaimed(CLAIM_MS)
     const mine = [...this.owned.values()].filter((n) => !this.pending.has(n.commitment.toString()))
     const spent = this.indexer.spentLocal(this.vault, mine.map((n) => toHex(n.nullifier))) // synced just above
     const notes = mine.filter((_, i) => !spent[i]).sort(byAmountDesc)
@@ -1193,7 +1362,7 @@ export class SottoVaultWallet {
   /**
    * A new fresh address (reserves it), from THIS DEVICE'S STORE ONLY: no chain read happens here (review client-1 N3: a
    * probe of the next address before every withdrawal told the RPC which addresses are coming).
-   *  - serialised in this process (N4) and, with `freshLock`, across tabs (round 3 R4);
+   *  - serialised in this process (N4) and across tabs (round 3 R4);
    *  - an index handed out earlier that never went into a submitted withdrawal, and is older than
    *    FRESH_REUSE_AFTER_MS, is handed out again (N5);
    *  - otherwise the next index of this install's LANE (a random lane, see FRESH_LANES): highest index in the lane
@@ -1203,14 +1372,11 @@ export class SottoVaultWallet {
   freshAddress(): Promise<{ address: Address; index: number }> {
     const run = this.freshLock.then(() => this.crossFresh(() => this.freshAddressNow()))
     this.freshLock = run.then(() => {}, () => {})
-    return run
+    return answered(run)
   }
 
   private freshLock: Promise<void> = Promise.resolve()
-  private readonly crossFreshLock?: <T>(fn: () => Promise<T>) => Promise<T>
-  private crossFresh<T>(fn: () => Promise<T>): Promise<T> {
-    return this.crossFreshLock ? this.crossFreshLock(fn) : fn()
-  }
+  private readonly crossFresh: <T>(fn: () => Promise<T>) => Promise<T>
   /** fresh indexes handed out in this process and not yet in a submitted withdrawal */
   private freshInProcess = new Set<number>()
   /** this wallet instance (a tab, the extension worker, a bot process): who handed an index out */
@@ -1282,28 +1448,40 @@ export class SottoVaultWallet {
 
   /** a withdrawal to fresh address `to` is being submitted: from now on its index is never handed out again */
   private freshSubmitting(to: Address): Promise<number | undefined> {
-    return this.crossFresh(() => this.freshSubmittingNow(to))
+    return answered(this.crossFresh(() => this.freshSubmittingNow(to)))
   }
 
   private async freshSubmittingNow(to: Address): Promise<number | undefined> {
     const i = await this.freshIndexOf(to)
     if (i === undefined) return undefined
     const sent = await loadJson<number[]>(this.store, 'freshSent', [])
+    if (this.freshInProcess.has(i)) {
+      // handed out here for a payment that comes only now. After FRESH_REUSE_AFTER_MS another tab may have got it as well
+      const h = (await loadJson<Record<string, number | { ctx: string }>>(this.store, 'freshHandedAt', {}))[String(i)]
+      if (sent.includes(i) || (typeof h === 'object' && h.ctx !== this.freshCtx)) {
+        throw Object.assign(new Error('Another tab has taken this one-time address meanwhile. Nothing was sent: use a new one.'), { code: 'FRESH_TAKEN' })
+      }
+    }
     if (!sent.includes(i)) await saveJson(this.store, 'freshSent', [...sent, i])
     this.freshInProcess.delete(i)
     return i
   }
 
-  /** the withdrawal to `to` was refused BEFORE it was sent: its index may be handed out again */
+  /** the withdrawal was never handed to the relayer: its index may be handed out again (if the store fails, it stays used) */
   private async freshNotSent(i: number | undefined) {
     if (i === undefined) return
-    const sent = await loadJson<number[]>(this.store, 'freshSent', [])
-    if (sent.includes(i)) await saveJson(this.store, 'freshSent', sent.filter((x) => x !== i))
+    const write = async () => {
+      const sent = await loadJson<number[]>(this.store, 'freshSent', [])
+      if (sent.includes(i)) await saveJson(this.store, 'freshSent', sent.filter((x) => x !== i))
+    }
+    await within(this.crossFresh(write), STORE_WAIT.ms).catch(() => {})
   }
 
   /** the fresh one-time addresses this device handed out (index + address), in the order they were first handed out */
   async freshAccounts(): Promise<{ index: number; address: Address }[]> {
-    const used = await loadJson<number[]>(this.store, 'withdrawIndexes', [])
+    const read = () => loadJson<number[]>(this.store, 'withdrawIndexes', [])
+    // in the lock, because only then it is certain that this tab sees what another one just wrote
+    const used = await this.crossFresh(read).catch((e) => ((e as { waited?: unknown })?.waited ? read() : Promise.reject(e)))
     return used.map((index) => ({ index, address: this.withdrawAccount(index).address }))
   }
 
@@ -1349,13 +1527,15 @@ export class SottoVaultWallet {
       if (last >= 0) lanesFound.push(lane)
     }
     if (o.record !== false && out.length) {
-      const have = await loadJson<number[]>(this.store, 'withdrawIndexes', [])
-      const sent = await loadJson<number[]>(this.store, 'freshSent', [])
-      const lanes = await loadJson<number[]>(this.store, 'freshLanesTaken', [])
-      await saveJson(this.store, 'withdrawIndexes', [...new Set([...have, ...out.map((x) => x.index)])])
-      await saveJson(this.store, 'freshSent', [...new Set([...sent, ...out.map((x) => x.index)])])
-      // lanes in use elsewhere: this install never picks one of them for itself (it keeps or picks its own)
-      await saveJson(this.store, 'freshLanesTaken', [...new Set([...lanes, ...lanesFound])])
+      await this.crossFresh(async () => {
+        const have = await loadJson<number[]>(this.store, 'withdrawIndexes', [])
+        const sent = await loadJson<number[]>(this.store, 'freshSent', [])
+        const lanes = await loadJson<number[]>(this.store, 'freshLanesTaken', [])
+        await saveJson(this.store, 'withdrawIndexes', [...new Set([...have, ...out.map((x) => x.index)])])
+        await saveJson(this.store, 'freshSent', [...new Set([...sent, ...out.map((x) => x.index)])])
+        // lanes in use elsewhere: this install never picks one of them for itself (it keeps or picks its own)
+        await saveJson(this.store, 'freshLanesTaken', [...new Set([...lanes, ...lanesFound])])
+      })
     }
     return out
   }
@@ -1366,13 +1546,26 @@ export class SottoVaultWallet {
   }
 
   async localHistory(): Promise<LocalHistoryEntry[]> {
-    return loadJson<LocalHistoryEntry[]>(this.store, 'history', [])
+    return within(loadJson<LocalHistoryEntry[]>(this.store, 'history', []), STORE_WAIT.ms)
   }
 
+  private readonly listLock: (key: string) => string
+
+  /** change one value of the store: read, changed and written in one turn, whatever other tabs do */
+  private update<T>(key: string, fallback: T, fn: (x: T) => T): Promise<void> {
+    return withStoreLock(this.listLock(key), async (late) => {
+      const x = fn(await loadJson<T>(this.store, key, fallback))
+      if (!late()) await saveJson(this.store, key, x)
+    })
+  }
+
+  private recordDeposit(d: DepositRecord) {
+    return this.update<DepositRecord[]>('deposits', [], (recs) => [...recs, d].slice(-1000))
+  }
+
+  /** the transaction is done: a store that cannot be written, or hangs, does not turn it into a failure or hold it up */
   private async record(e: LocalHistoryEntry) {
-    const h = await this.localHistory()
-    h.push(e)
-    await saveJson(this.store, 'history', h.slice(-5000))
+    await within(this.update<LocalHistoryEntry[]>('history', [], (h) => [...h, e].slice(-5000)), STORE_WAIT.ms).catch(() => {})
   }
 
   // ---------------------------------------------------------------- privacy checks
@@ -1436,9 +1629,7 @@ export class SottoVaultWallet {
     const r = await this.client.waitForTransactionReceipt({ hash: h })
     if (r.status !== 'success') throw new Error(`deposit reverted: ${h}`)
     this.applyLogs(r.logs as any, h, Number(r.blockNumber))
-    const recs = await this.depositRecords()
-    recs.push({ token: getAddress(token), amount: amount.toString(), from: account.address, time: Date.now(), hash: h })
-    await saveJson(this.store, 'deposits', recs.slice(-1000))
+    await within(this.recordDeposit({ token: getAddress(token), amount: amount.toString(), from: account.address, time: Date.now(), hash: h }), STORE_WAIT.ms).catch(() => {}) // it is made, see record
     await this.record({ time: Date.now(), type: 'deposit', token: getAddress(token), amount: amount.toString(), hash: h, counterparty: account.address })
     if (!isAddressEqual(token, this.dep.WHYPE) && !(await this.hasGasNote())) {
       this.warn({ code: 'NO_GAS_NOTE', level: 'warn', token, message: 'No private HYPE for relayer fees: transfers of this token would reveal it. Deposit a little HYPE too.' })
@@ -1459,11 +1650,7 @@ export class SottoVaultWallet {
     const gasPart = isAddressEqual(token, this.dep.WHYPE) ? await this.gasReserve(amount) : 0n
     const parts = gasPart > 0n ? [amount - gasPart, gasPart] : [amount]
     const notes = parts.map((a) => new Note({ owner: this.keys, keyIndex: oneTimeKey(), amount: a, asset }))
-    if (from) {
-      const recs = await this.depositRecords()
-      recs.push({ token: getAddress(token), amount: amount.toString(), from: getAddress(from), time: Date.now() })
-      await saveJson(this.store, 'deposits', recs.slice(-1000))
-    }
+    if (from) await this.recordDeposit({ token: getAddress(token), amount: amount.toString(), from: getAddress(from), time: Date.now() })
     return {
       method: notes.length === 2 ? 'shieldTwo' : 'shield',
       vault: this.vault,
@@ -1518,22 +1705,215 @@ export class SottoVaultWallet {
 
   // ---------------------------------------------------------------- private actions (via the relayer)
 
-  /** Private transfer: `amount` arrives in full, the relayer fee is paid on top (from the gas note if possible). */
+  /**
+   * Private transfer: `amount` arrives in full, the relayer fee is paid on top (from the gas note if possible).
+   * One call pays at most once: proofs it makes again exclude the ones before. When it ends with an error although the
+   * relayer has one of them, it throws OUTCOME_UNKNOWN (OutcomeUnknownError), and the same payment again (recipient, token,
+   * exact amount) excludes it too (EARLIER_LANDED, once, when it landed). Each proof is on record before it is handed over, so
+   * that also holds after a crash. It needs this device's store. To tell equal payments apart keep the fingerprints yourself
+   * (`beforeRelay`) and pass them to the next try (`conflictWith`).
+   */
   async send(token: Address, to: Recipient, amount: bigint): Promise<Hex> {
     return (await this.sendTimed(token, to, amount)).hash
   }
 
   /** send() that also returns the action's timeline (marks click ... confirmed, relayer timings, block) */
-  async sendTimed(token: Address, to: Recipient, amount: bigint): Promise<TimedHash> {
+  async sendTimed(token: Address, to: Recipient, amount: bigint, o: SendOptions = {}): Promise<TimedHash> {
     const op = this.newOp('send')
     op.mark('click')
-    return this.sendWith(op, token, to, amount)
+    const recipient = await this.resolve(to)
+    return this.action(op, sendId(token, recipient, amount), o, () => this.sendWith(op, token, to, amount, o, recipient))
   }
 
-  private async sendWith(op: OpTimeline, token: Address, to: Recipient, amount: bigint): Promise<TimedHash> {
-    const recipient = await this.resolve(to)
+  /**
+   * Run one action of the user. `id` tells whether a later one is the same: then that one excludes what this one leaves
+   * open. Callers that keep the fingerprints themselves (`beforeRelay`, `conflictWith`) decide that on their own.
+   * How an earlier one ended is judged at the latest block, not at a final one (that would hold up every repeat for minutes):
+   * if the chain is reorganised after that, a transaction taken for dead can land after all.
+   */
+  private async action<T>(op: OpTimeline, id: ActionId | undefined, o: RelayOptions, run: () => Promise<T>): Promise<T> {
+    this.startAction(op, o)
+    // put on record by the caller, or nothing that could be repeated by mistake
+    if (!id || o.beforeRelay || o.conflictWith) {
+      try {
+        return await run()
+      } catch (e) {
+        throw await this.actionFailed(op, undefined, e)
+      }
+    }
+    const rec = await this.openActions.begin(op.id, id, (xs) => this.entryEnds(xs), Math.min(o.since ?? Infinity, op.timeline[0]?.at ?? Date.now()))
+    /** it did not land as far as the wallet knows */
+    const still = (a: OpenAction) => a.open.every((x) => op.earlier.some((y) => proofKey(y) === proofKey(x)))
+    op.keep = async (p) => {
+      await rec.add(p, op.earlier, op.freshIndex)
+      return () => rec.drop(p)
+    }
+    let r: T
+    try {
+      for (const a of rec.tried) {
+        for (const { at, ...x } of a.open) op.earlier.push({ ...x, triedAt: at })
+      }
+      // those that can never land any more are left out (only looked up when a note of them is known to be spent)
+      if (rec.tried.length) await this.judgeEarlier(op)
+      op.freshIndex = rec.tried.find((a) => a.fresh && still(a))?.fresh?.at(-1)
+      r = await run()
+    } catch (e) {
+      throw await this.actionFailed(op, rec, e)
+    }
+    if (op.receipt) {
+      // it is on chain and spends a note of each of them: they never land, and their one-time addresses get nothing
+      for (const i of rec.tried.filter(still).flatMap((a) => a.fresh ?? [])) if (i !== op.freshIndex) await this.freshNotSent(i)
+      await rec.end({ done: true })
+    } else {
+      // only the relayer says so: it stays on record until the own RPC has the receipt (checkClaimed)
+      const last = op.earlier.filter((x) => x.mine).at(-1)
+      if (last) last.told = true
+      await rec.end({ open: op.earlier, done: true })
+    }
+    return r
+  }
+
+  private async actionFailed(op: OpTimeline, rec: ActionRecord | undefined, e: unknown): Promise<unknown> {
+    let hash = op.hash
+    let landed = false
+    if (!isEarlierLanded(e)) {
+      try {
+        await this.judgeEarlier(op)
+      } catch (x) {
+        if (isEarlierLanded(x)) e = x
+        else {
+          // its answer was lost and it is on chain already
+          landed = true
+          hash = (x as { hash?: Hex }).hash ?? hash
+        }
+      }
+    }
+    if (isEarlierLanded(e)) {
+      await rec?.end({ done: true })
+      return e
+    }
+    const left = op.earlier.filter((x) => x.mine || x.triedAt !== undefined)
+    // whatever stopped it: whoever repeats it by himself must not do so when another tab made the same action meanwhile
+    const other = left.length ? undefined : await rec?.madeElsewhere()
+    await rec?.end({ open: op.earlier, elsewhere: !!other })
+    if (!left.length) return other ? Object.assign(other, { cause: e }) : e
+    const mine = left.some((x) => x.mine)
+    const open = left.map((x) => ({ nullifiers: [...x.nullifiers], commitments: [...(x.commitments ?? [])], ...(x.order ? { order: x.order } : {}) }))
+    const refused = !landed && left.every((x) => x.refused)
+    const inner = (e as { code?: unknown })?.code === 'OUTCOME_UNKNOWN' ? (e as { cause?: unknown }).cause : undefined
+    const cause = inner instanceof Error ? inner : e
+    const rest = [cause, (cause as Error)?.cause].find(isRelayerCooldown)?.retryAfter
+    return Object.assign(
+      new Error(`${refused ? 'the relayer refused the transaction, but has it: it' : 'the relayer gave no clear answer: the transaction'} may still go through${hash ? ` (${hash})` : ''}${rec ? '. The same action with the same amount again excludes it, so that at most one of them happens' : ''}${rest ? `. The relayer takes its notes again after ${new Date(rest * 1000).toLocaleTimeString()}` : ''}`),
+      { code: 'OUTCOME_UNKNOWN' as const, open, refused, ...(mine ? {} : { repeat: true as const }), ...(hash ? { hash } : {}), ...(rest ? { retryAfter: rest } : {}), cause },
+    ) satisfies OutcomeUnknownError
+  }
+
+  /** what became of each transaction of these entries of the record */
+  private async entryEnds(xs: readonly OpenAction[]): Promise<ProofEnd[][]> {
+    await this.indexer.syncNullifiers(this.vault).catch(() => {})
+    const look = this.outcomes()
+    const ends: ProofEnd[][] = []
+    for (const { open } of xs) {
+      const of: ProofEnd[] = []
+      for (const p of open) {
+        const x = this.indexer.spentLocal(this.vault, p.nullifiers).some(Boolean) ? await look(p).catch(() => null) : null
+        of.push(x?.status === 'landed' && p.told ? 'told' : x?.status ?? 'open')
+      }
+      ends.push(of)
+    }
+    return ends
+  }
+
+  /**
+   * RECORD_DAMAGED: start a new record of open transactions. Only after the user checked which of the last payments arrived:
+   * one that the old record knew can still land next to a new one. False: the record is fine, nothing was changed
+   */
+  resetOpenRecord(): Promise<boolean> {
+    return this.openActions.reset()
+  }
+
+  /** the exactly-once options of a call, kept with its action: they hold on every way it may take */
+  private startAction(op: OpTimeline, o: RelayOptions) {
+    if (o.beforeRelay) {
+      op.beforeRelay = o.beforeRelay
+      op.answerMs = o.answerMs ?? this.relayAnswerMs
+    }
+    if (o.mayRelay) {
+      op.mayRelay = async () => {
+        try {
+          await o.mayRelay!()
+        } catch (e) {
+          op.calledOff = true
+          throw e
+        }
+      }
+    }
+    for (const x of o.conflictWith ?? []) op.earlier.push('nullifiers' in x ? { nullifiers: [...x.nullifiers], commitments: [...x.commitments], ...(x.order ? { order: x.order } : {}) } : { nullifiers: [...x] })
+  }
+
+  /**
+   * What became of a transaction that was submitted without a clear answer (SendOptions.beforeRelay gave its
+   * fingerprints). 'landed' and 'dead' are read from a receipt of the wallet's OWN RPC, so a lying indexer or relayer
+   * cannot cause either: 'landed' = it is on chain; 'dead' = another transaction spent one of its notes, it can never
+   * land. 'open' = none of its notes is spent: it may still land (a reverted one too: anyone can submit it again).
+   * Throws when a service needed to tell is not available.
+   */
+  async spendOutcome(a: SpendFingerprints & { hash?: Hex }): Promise<SpendOutcome> {
+    return this.outcomes()(a)
+  }
+
+  /** spendOutcome for several transactions: what they have in common is looked up once */
+  private outcomes(): (a: SpendFingerprints & { hash?: Hex }) => Promise<SpendOutcome> {
+    const once = <T>(fn: (k: string) => Promise<T>) => {
+      const m = new Map<string, Promise<T>>()
+      return (k: string) => m.get(k) ?? (m.set(k, fn(k)), m.get(k)!)
+    }
+    const read = once(async (hash) => {
+      const r = await this.client.getTransactionReceipt({ hash: hash as Hex })
+      const [nulls, outs, orders] = [new Set<string>(), new Set<string>(), new Set<string>()]
+      if (r.status === 'success') {
+        for (const l of r.logs) {
+          if (l.address.toLowerCase() !== this.vault.toLowerCase()) continue
+          try {
+            const e = decodeEventLog({ abi: eventsAbi, data: l.data, topics: l.topics as [Hex, ...Hex[]] }) as any
+            if (e.eventName === 'NewNullifier') nulls.add(String(e.args.nullifier).toLowerCase())
+            else if (e.eventName === 'NewCommitment') {
+              outs.add(String(e.args.commitment).toLowerCase())
+              orders.add(keccak256(e.args.encryptedOutput))
+            }
+          } catch {}
+        }
+      }
+      return { nulls, outs, orders, blockNumber: Number(r.blockNumber) }
+    })
+    const spentBy = once(async (nullifiers) => {
+      const ns = nullifiers.split(',') as Hex[]
+      await this.checkClaimed(0, ns)
+      return this.indexer.spentBy(this.vault, ns)
+    })
+    return async (a) => {
+      const spender = spentBy(a.nullifiers.join())
+      spender.catch(() => {})
+      const ours = (r: Awaited<ReturnType<typeof read>>) => a.commitments.some((c) => r.outs.has(c.toLowerCase())) && (!a.order || r.orders.has(a.order.toLowerCase() as Hex))
+      if (a.hash) {
+        const r = await read(a.hash).catch(() => null)
+        if (r && ours(r)) return { status: 'landed', hash: a.hash, blockNumber: r.blockNumber }
+      }
+      const s = await spender
+      if (!s) return { status: 'open' }
+      if (!s.tx) throw new Error('the indexer is not available: it does not name the transaction that spent a note')
+      const r = await read(s.tx)
+      if (!r.nulls.has(s.nullifier.toLowerCase())) throw new Error('the indexer names a transaction that did not spend this note: not available')
+      return ours(r) ? { status: 'landed', hash: s.tx as Hex, blockNumber: r.blockNumber } : { status: 'dead' }
+    }
+  }
+
+  private async sendWith(op: OpTimeline, token: Address, to: Recipient, amount: bigint, o: SendOptions = {}, recipient?: ShieldedAddress): Promise<TimedHash> {
+    recipient ??= await this.resolve(to)
     const asset = assetOf(token)
-    const h = await this.spend(token, amount, 'transfer', (change) => [new Note({ recipient, amount, asset }), ...change], {}, op)
+    const cap = o.cap && this.startCap(o.cap)
+    const h = await this.spend(token, amount, 'transfer', (change) => [new Note({ recipient: recipient!, amount, asset }), ...change], { noVisibleFee: o.noVisibleFee, background: o.background, cap, noPreempt: !!o.background }, op)
     await this.recordSend(token, to, amount, h)
     return { hash: h, ...op.result() }
   }
@@ -1556,18 +1936,27 @@ export class SottoVaultWallet {
   async withdrawTimed(token: Address, amount: bigint, recipient?: Address, o: WithdrawOptions = {}): Promise<TimedHash> {
     const op = this.newOp('withdraw')
     op.mark('click')
-    return this.withdrawWith(op, token, amount, recipient, o)
+    return this.action(op, await this.withdrawId(token, [amount], recipient), o, () => this.withdrawWith(op, token, amount, recipient, o))
+  }
+
+  /** any new one-time address is the same recipient: a repeat gets another one */
+  private async withdrawId(token: Address, amounts: bigint[], recipient?: Address): Promise<ActionId> {
+    const index = recipient && (await answered(this.freshIndexOf(recipient)))
+    return { kind: 'withdraw', token, with: !recipient || index !== undefined ? 'fresh' : recipient, amounts }
   }
 
   private async withdrawWith(op: OpTimeline, token: Address, amount: bigint, recipient?: Address, o: WithdrawOptions = {}): Promise<TimedHash> {
-    const w = await this.withdrawPlan(token, amount, recipient, o)
-    // a fresh address is "used" from the moment its withdrawal may be sent; a refusal before sending frees it again
-    const fi = await this.freshSubmitting(w.to)
+    // an earlier try of this withdrawal may still land: the same one-time address, only one of the two can pay it
+    const w = await this.withdrawPlan(token, amount, recipient, recipient || o.freshIndex !== undefined || op.freshIndex === undefined ? o : { ...o, freshIndex: op.freshIndex })
+    // a fresh address is "used" from the moment its withdrawal may be sent; it is free again only when nothing that pays
+    // it was handed over (a refused withdrawal may still land)
+    const fi = (op.freshIndex = await this.freshSubmitting(w.to))
     let h: Hex
     try {
       h = await this.spend(token, w.amount, w.kind, (change) => change, { recipient: w.to, gasDrop: w.gasDrop, noPreempt: !!o.noPreempt }, op)
     } catch (e) {
-      if (!op.hash && !ticketOutcomeUnknown(op, 0, e)) await this.freshNotSent(fi)
+      // an earlier try of it landed, or still can: that one pays this address
+      if (!op.hash && !op.earlier.length && !op.timeline.some((x) => x.mark === 'submitted')) await this.freshNotSent(fi)
       throw e
     }
     await this.recordWithdraw(token, w.amount, w.to, h)
@@ -1594,7 +1983,7 @@ export class SottoVaultWallet {
       if (!pair.length || sum <= fee) break
       const op = this.newOp('withdraw')
       op.mark('click')
-      const h = await this.spend(token, sum - fee, 'withdraw', (change) => change, { recipient, inputs: pair, noPreempt: true }, op)
+      const h = await this.action(op, undefined, {}, () => this.spend(token, sum - fee, 'withdraw', (change) => change, { recipient, inputs: pair, noPreempt: true }, op))
       await this.recordWithdraw(token, sum - fee, recipient, h)
       hashes.push(h)
       withdrawn += sum - fee
@@ -1640,6 +2029,66 @@ export class SottoVaultWallet {
     if (hit) return hit.amount
     const r = roundExitAmount(amount)
     this.exitChoices.set(key, { amount: r, at: now })
+    return r
+  }
+
+  /**
+   * What a swap of at most `amount` of tokenIn does now, so that a screen can show it and the swap keep to it. The cap is
+   * the fee now, merges included, with room for a rise. When a private WHYPE note pays it: the rounded amount, and the fee
+   * beside it (part of `spent` when tokenIn is WHYPE itself). Else tokenIn pays it, and the fee comes off BEFORE the
+   * rounding, so "all" stays payable; only a WHYPE buy keeps its amount
+   * (tickets and quick buys are made for it) and has the fee on top, as long as the balance covers both.
+   * From the notes known locally; `waitMs` bounds the wait for a first sync. `own`: for a preparation, which cannot use
+   * notes another one holds.
+   */
+  async swapPlan(tokenIn: Address, amount: bigint, o: { own?: boolean; group?: string; waitMs?: number } = {}): Promise<SwapPlan> {
+    const token = getAddress(tokenIn)
+    const first = this.exitAmount(token, amount)
+    const whype = getAddress(this.dep.WHYPE)
+    /** a WHYPE note pays. Without `p` (nothing known) no fee is within the cap: the swap itself says what is missing */
+    const byGasNote = (amountIn: bigint, held: bigint, p?: { fee: bigint; merges: number }): SwapPlan => {
+      const own = token === whype
+      const room = p ? feeRoom(p.fee) : 0n
+      const fee = own && p && room > held - amountIn ? held - amountIn : room
+      return { amountIn, spent: own ? amountIn + fee : amountIn, cap: { feeToken: whype, fee, merges: p?.merges ?? 0, cached: true } }
+    }
+    if (!this.stateKnown) {
+      const synced = this.allNotes({ cached: true }).catch(() => {})
+      await (o.waitMs === undefined ? synced : Promise.race([synced, sleep(o.waitMs)]))
+    }
+    const held = this.localBalance(token)
+    // more than there is: the swap itself says so
+    if (held < first) return byGasNote(first, held)
+    const top = amount < held ? amount : held
+    // unknown fee (relayer unreachable, a token it cannot price): the swap itself says so
+    const preview = async (x: bigint) => {
+      const p = await this.spendPreview(token, 'swap', x, { local: o.own ? 'free' : 'gas', group: o.group }).catch(() => undefined)
+      // the notes may be in a prepared swap of the same form (the click relays or releases it) or in an open try (a repeat spends them)
+      return (!p || p.short) && !o.own ? this.spendPreview(token, 'swap', x, { local: 'all' }).catch(() => undefined) : p
+    }
+    let amountIn = first
+    let p = await preview(first)
+    for (let i = 0; p && i < 4; i++) {
+      if (p.via === 'gas-note' && !p.short) return byGasNote(amountIn, held, p)
+      const cap: SpendCap = { feeToken: token, fee: feeRoom(p.fee), merges: p.merges, cached: true }
+      if (!i && !p.short && isAddressEqual(token, this.dep.WHYPE) && first + cap.fee <= held) return { amountIn, spent: first + cap.fee, cap }
+      if (cap.fee >= top) throw new Error('amount is smaller than the relayer fee')
+      amountIn = first + cap.fee <= top ? first : this.exitBelow(token, amount, top - cap.fee)
+      const q = await preview(amountIn)
+      if (q?.via === 'token' && !q.short && q.fee <= p.fee && q.merges <= p.merges) return { amountIn, spent: amountIn + cap.fee, cap }
+      p = q
+    }
+    return byGasNote(first, held)
+  }
+
+  /** exitAmount for a swap of `amount` that may use at most `max` (its fee comes off): one pick per `amount` while it fits */
+  private exitBelow(token: Address, amount: bigint, max: bigint): bigint {
+    if (!this.privacy.roundPublicExits) return max
+    const key = `${token}:${amount}:fee`
+    const hit = this.exitChoices.get(key)
+    if (hit && Date.now() - hit.at <= 15 * 60_000 && hit.amount <= max && hit.amount * 100n >= max * 96n) return hit.amount
+    const r = roundExitAmount(max)
+    this.exitChoices.set(key, { amount: r, at: Date.now() })
     return r
   }
 
@@ -1708,11 +2157,11 @@ export class SottoVaultWallet {
   }
 
   private async setLeftover(token: Address, amount: bigint) {
-    const m = await loadJson<Record<string, string>>(this.store, 'exitLeftovers', {})
-    const k = getAddress(token).toLowerCase()
-    if (amount > 0n) m[k] = amount.toString()
-    else delete m[k]
-    await saveJson(this.store, 'exitLeftovers', m)
+    const write = this.update<Record<string, string>>('exitLeftovers', {}, (m) => {
+      const { [getAddress(token).toLowerCase()]: _, ...rest } = m
+      return amount > 0n ? { ...rest, [getAddress(token).toLowerCase()]: amount.toString() } : rest
+    })
+    await within(write, STORE_WAIT.ms)
   }
 
   private leftoverWarning(token: Address, dust: bigint): PrivacyWarning {
@@ -1791,7 +2240,16 @@ export class SottoVaultWallet {
   async runScheduled(o: { walletClient?: WalletClient; now?: number } = {}): Promise<ScheduledItem[]> {
     const ex: Record<string, Executor> = {
       ...this.executors,
-      withdraw: async (i) => this.withdraw(i.token, BigInt(i.amount), i.recipient, { freshIndex: i.recipientIndex }),
+      // the item keeps what was handed to a relayer: a later try of it excludes that, or finds that it landed
+      withdraw: async (i, save) =>
+        this.withdraw(i.token, BigInt(i.amount), i.recipient, {
+          freshIndex: i.recipientIndex,
+          conflictWith: i.relayed ?? [],
+          beforeRelay: async (a) => {
+            i.relayed = [...(i.relayed ?? []), { nullifiers: [...a.nullifiers], commitments: [...a.commitments] }]
+            await save?.()
+          },
+        }),
     }
     if (o.walletClient) ex.deposit = async (i) => this.deposit(o.walletClient!, i.token, BigInt(i.amount))
     return this.queue.runDue(ex, o.now)
@@ -1889,9 +2347,12 @@ export class SottoVaultWallet {
 
   // ---------------------------------------------------------------- swaps (never delayed, never split)
 
-  /** All routes for a private swap, best first. `amountIn` leaves your notes (adapter fee 0.3% included). */
+  /**
+   * The routes a private swap would try now, best first (without those the relayer refused in the last minutes). `amountIn`
+   * leaves your notes (adapter fee 0.3% included).
+   */
   async quoteSwap(tokenIn: Address, tokenOut: Address, amountIn: bigint): Promise<Route[]> {
-    return this.quoteRoutes(tokenIn, tokenOut, amountIn, this.dep.vaultSwapAdapter)
+    return this.usableRoutes(tokenIn, tokenOut, await this.quoteRoutes(tokenIn, tokenOut, amountIn, this.dep.vaultSwapAdapter))
   }
 
   /**
@@ -1959,16 +2420,17 @@ export class SottoVaultWallet {
 
   /**
    * Private swap: `amountIn` of tokenIn from your notes -> tokenOut, shielded straight back into the vault.
-   * Tries routes best-first; if the relayer's simulation rejects one, re-proves with the next.
+   * Tries routes best-first; if the relayer's simulation rejects one, re-proves with the next (which spends a note of all
+   * earlier ones: the chain accepts at most one).
    * `includeFee`: when the fee would come out of tokenIn (no gas note), take it out of amountIn ("sell all").
    */
   async swap(
     tokenIn: Address, tokenOut: Address, amountIn: bigint,
-    o: { slippageBps?: number; routes?: Route[]; includeFee?: boolean; sellAll?: boolean; minOutPer?: { out: bigint; per: bigint }; noPreempt?: boolean } = {},
+    o: { slippageBps?: number; routes?: Route[]; includeFee?: boolean; sellAll?: boolean; minOutPer?: { out: bigint; per: bigint }; noPreempt?: boolean } & RelayOptions & ExactSwapOptions = {},
   ): Promise<SwapResult> {
     const op = this.newOp('swap')
     op.mark('click')
-    return this.swapWith(op, tokenIn, tokenOut, amountIn, o)
+    return this.action(op, swapId(tokenIn, tokenOut, amountIn, o.typed), o, () => this.swapWith(op, tokenIn, tokenOut, amountIn, o))
   }
 
   /** the swap's amountIn after `includeFee` and the public-exit rounding (what leaves the notes, public) */
@@ -1993,7 +2455,7 @@ export class SottoVaultWallet {
     if (given) return { routes: this.usableRoutes(tokenIn, tokenOut, given) }
     const entry = this.quotes.get(tokenIn, tokenOut, amountIn, 'swap')
     if (entry) return { routes: this.usableRoutes(tokenIn, tokenOut, entry.routes), entry }
-    return { routes: this.usableRoutes(tokenIn, tokenOut, await this.quoteSwap(tokenIn, tokenOut, amountIn)) }
+    return { routes: await this.quoteSwap(tokenIn, tokenOut, amountIn) }
   }
 
   /** routes the relayer refused recently (key: pair + venue + description) -> until, reason */
@@ -2054,13 +2516,15 @@ export class SottoVaultWallet {
   /** router calldata + adapterData of a swap through `route` (pre-built by the QuoteBook when it fits) */
   private async swapOrder(route: Route, tokenOut: Address, slip: bigint, entry?: QuoteBookEntry, floor?: bigint) {
     const adapter = this.dep.vaultSwapAdapter
-    let minOut = (route.amountOut * (10_000n - slip)) / 10_000n
+    const own = (route.amountOut * (10_000n - slip)) / 10_000n
+    let minOut = own
     // a caller's level (an order's limit / take-profit): the proof never accepts less, whatever the slippage
     if (floor !== undefined && floor > minOut) {
       if (route.amountOut < floor) throw Object.assign(new Error('slippage: the price is beyond the order level'), { code: 'BEYOND_LEVEL' })
       minOut = floor
     }
-    const pre = this.quotes.prebuilt(entry, route, minOut, Number(slip), PREBUILT_MIN_LEFT_SEC)
+    // the order's own minOut is what the adapter enforces: router calldata built for a lower one still serves
+    const pre = this.quotes.prebuilt(entry, route, own, Number(slip), PREBUILT_MIN_LEFT_SEC)
     const deadline = pre?.deadline ?? BigInt(Math.floor(Date.now() / 1000) + 900)
     const ex = pre?.exec ?? (await this.routeExecution(route, minOut, adapter, deadline, Number(slip)))
     const out = new Note({ owner: this.keys, keyIndex: oneTimeKey(), amount: 0n, asset: assetOf(tokenOut) })
@@ -2075,11 +2539,14 @@ export class SottoVaultWallet {
 
   private async swapWith(
     op: OpTimeline, tokenIn: Address, tokenOut: Address, amountIn: bigint,
-    o: { slippageBps?: number; routes?: Route[]; includeFee?: boolean; sellAll?: boolean; minOutPer?: { out: bigint; per: bigint }; noPreempt?: boolean } = {},
+    o: { slippageBps?: number; routes?: Route[]; includeFee?: boolean; sellAll?: boolean; minOutPer?: { out: bigint; per: bigint }; noPreempt?: boolean } & ExactSwapOptions = {},
   ): Promise<SwapResult> {
     const slip = BigInt(o.slippageBps ?? 300)
     // routes quoted for another amount than the rounded one are re-quoted
-    const a = await this.swapAmount(tokenIn, amountIn, o.includeFee)
+    const a = o.exactIn ? { amount: amountIn, unrounded: amountIn } : await this.swapAmount(tokenIn, amountIn, o.includeFee)
+    const exact = {
+      ...(o.noVisibleFee ? { noVisibleFee: true } : {}), ...(o.cap ? { cap: this.startCap(o.cap) } : {}),
+    }
     amountIn = a.amount
     if (amountIn !== a.unrounded && o.routes) o = { ...o, routes: undefined }
     const { routes, entry } = await this.swapRoutes(tokenIn, tokenOut, amountIn, o.routes)
@@ -2094,13 +2561,13 @@ export class SottoVaultWallet {
       const { adapter, adapterData } = await this.swapOrder(route, tokenOut, slip, entry, floor)
       op.mark('exec-ready')
       try {
-        const hash = await this.spend(tokenIn, amountIn, 'swap', (change) => change, { recipient: adapter, adapterData, noPreempt: !!o.noPreempt }, op, { tokenIn, tokenOut, route })
+        const hash = await this.spend(tokenIn, amountIn, 'swap', (change) => change, { recipient: adapter, adapterData, noPreempt: !!o.noPreempt, ...exact }, op, { tokenIn, tokenOut, route })
         await this.afterSwap(tokenIn, tokenOut, amountIn, hash, o.sellAll)
         return { hash, route, amountIn, ...op.result() }
       } catch (e) {
         lastErr = e
         const msg = (e as Error).message
-        if (op.hash || !/relayer 4\d\d|simulat|revert|already being relayed/i.test(msg)) throw e
+        if (op.hash || op.calledOff || !/relayer 4\d\d|simulat|revert|already being relayed/i.test(msg)) throw e
         op.retry(`route ${route.description}: ${msg}`)
         this.emit({ stage: 'route', description: route.description, rejected: msg.slice(0, 200) })
       }
@@ -2131,26 +2598,30 @@ export class SottoVaultWallet {
    * click only signs an order), else a swap prepared for this token and size while it was on screen (QuickTrades,
    * `w.quick.set(token, { buy })`: the click only relays), else a normal private swap with a proof at the click.
    * `path` says which ran; `retryReason` why an earlier way was left (a ticket order refused, a prepared proof that
-   * became invalid or was refused).
+   * became invalid or was refused). `limit`: the numbers shown for this buy; a ticket or a prepared swap outside them
+   * is not used.
    */
-  async buyFast(tokenOut: Address, amountIn: bigint, o: { slippageBps?: number; routes?: Route[]; noPreempt?: boolean } = {}): Promise<FastTradeResult> {
+  async buyFast(tokenOut: Address, amountIn: bigint, o: { slippageBps?: number; routes?: Route[]; noPreempt?: boolean; limit?: SwapLimit } & RelayOptions = {}): Promise<FastTradeResult> {
     const op = this.newOp('buy')
     op.mark('click')
-    if (this.tickets.available && (TICKET_SIZES as readonly bigint[]).includes(amountIn)) {
+    return this.action(op, swapId(this.dep.WHYPE, tokenOut, amountIn, o.limit?.amountIn), o, () => this.buyWith(op, tokenOut, amountIn, o))
+  }
+
+  private async buyWith(op: OpTimeline, tokenOut: Address, amountIn: bigint, { limit, ...o }: NonNullable<Parameters<SottoVaultWallet['buyFast']>[2]>): Promise<FastTradeResult> {
+    if (!op.earlier.length && this.tickets.available && (TICKET_SIZES as readonly bigint[]).includes(amountIn) && (!limit || limit.amountIn === amountIn)) {
       const from = op.timeline.length
       try {
-        const r = await this.tickets.buy(tokenOut, amountIn, { ...o, op })
+        const r = await this.tickets.buy(tokenOut, amountIn, { ...o, op, ...(limit ? { minOut: limit.minOut, maxFee: limit.cap.fee } : {}) })
         if (r) return await this.fastDone(r, this.dep.WHYPE, tokenOut, false, op)
       } catch (e) {
-        const unknown = ticketOutcomeUnknown(op, from, e)
-        if (unknown) throw unknown
+        await this.ticketFailed(op, from, e)
         op.retry(`ticket: ${(e as Error).message}`)
         this.emit({ stage: 'route', description: 'ticket', rejected: (e as Error).message.slice(0, 200) })
       }
     }
     const p = this.quick.take(tokenOut, 'buy', { amount: amountIn, slippageBps: o.slippageBps })
-    if (p) return this.fastPrepared(p, op)
-    const r = await this.swapWith(op, this.dep.WHYPE, tokenOut, amountIn, o)
+    if (p) return this.fastPrepared(p, op, limit)
+    const r = await this.swapWith(op, this.dep.WHYPE, tokenOut, limit?.amountIn ?? amountIn, { ...o, ...(limit ? exactly(limit) : {}) })
     return { ...r, viaTicket: false, path: 'fallback' }
   }
 
@@ -2159,12 +2630,17 @@ export class SottoVaultWallet {
    * proof at the click), else the sell prepared for this share while the token was on screen (QuickTrades), else a
    * normal private swap of that share of the whole balance (rounded like every public exit).
    */
-  async sellFast(token: Address, fractionBps = 10_000, o: { slippageBps?: number; routes?: Route[]; allowLeftover?: boolean; noPreempt?: boolean } = {}): Promise<FastTradeResult> {
+  async sellFast(token: Address, fractionBps = 10_000, o: { slippageBps?: number; routes?: Route[]; allowLeftover?: boolean; noPreempt?: boolean } & RelayOptions = {}): Promise<FastTradeResult> {
     const op = this.newOp('sell')
     op.mark('click')
     // the leaves already downloaded are decrypted first (local, usually nothing): the ticket and the prepared sell are
     // checked against the position as it is now, so a buy that landed since is never left out of the sale
     await this.scan()
+    const amount = (this.localBalance(token) * BigInt(fractionBps)) / 10_000n
+    return this.action(op, { ...swapId(token, this.dep.WHYPE, amount), share: fractionBps }, o, () => this.sellWith(op, token, fractionBps, o))
+  }
+
+  private async sellWith(op: OpTimeline, token: Address, fractionBps: number, o: NonNullable<Parameters<SottoVaultWallet['sellFast']>[2]>): Promise<FastTradeResult> {
     // nothing but an earlier sale's rounding leftover: refused on EVERY path (ticket, prepared, fallback), not only the
     // fallback (mainnet 2026-12-02: the extension's "Sell all" sold 713, 2.7, 0.014 and 0.0001 MONDESKS of leftovers
     // through prepared / ticket sells, each linkable to the sale before and each paying a relayer fee)
@@ -2177,15 +2653,14 @@ export class SottoVaultWallet {
         throw Object.assign(new Error(w.message), { code: 'LEFTOVER_ONLY' })
       }
     }
-    if (this.tickets.available) {
+    if (!op.earlier.length && this.tickets.available) {
       const from = op.timeline.length
       try {
         const position = this.localNotes(token).map((n) => n.commitment)
         const r = await this.tickets.sell(token, fractionBps, { ...o, op, position })
         if (r) return await this.fastDone(r, token, this.dep.WHYPE, fractionBps === 10_000, op)
       } catch (e) {
-        const unknown = ticketOutcomeUnknown(op, from, e)
-        if (unknown) throw unknown
+        await this.ticketFailed(op, from, e)
         op.retry(`ticket: ${(e as Error).message}`)
         this.emit({ stage: 'route', description: 'ticket', rejected: (e as Error).message.slice(0, 200) })
       }
@@ -2206,11 +2681,32 @@ export class SottoVaultWallet {
     return { ...r, viaTicket: false, path: 'fallback' }
   }
 
+  /**
+   * May a normal trade follow a ticket order that did not go through? Returns when it may (it then excludes the order).
+   * Not when the outcome is unknown, and not when the relayer lets the order's notes rest (it reverted on chain): the
+   * relayer would refuse a trade that excludes the order, and one with other notes could be executed next to it.
+   */
+  private async ticketFailed(op: OpTimeline, from: number, e: unknown): Promise<void> {
+    const unknown = op.calledOff ? (e as Error) : ticketOutcomeUnknown(op, from, e)
+    if (unknown) throw unknown
+    if (!op.earlier.length || !(op.hash || isRelayerCooldown(e))) return
+    await this.indexer.syncNullifiers(this.vault).catch(() => {})
+    try {
+      await this.judgeEarlier(op)
+    } catch (x) {
+      if (!(x instanceof LandedEarlier)) throw x
+      throw Object.assign(new Error(`the order was executed although the relayer reported a failure (${x.hash}): check the balance before trading again`), { code: 'OUTCOME_UNKNOWN', hash: x.hash, cause: e })
+    }
+    if (op.earlier.length) {
+      throw Object.assign(new Error(`the order did not go through, and it stays valid for up to two minutes: no second trade was made. Try again after that (${(e as Error).message.slice(0, 160)})`), { code: 'ORDER_STILL_VALID', cause: e })
+    }
+  }
+
   /** a quick buy / sell through its prepared swap: the click's timeline continues in the prepared submit */
-  private async fastPrepared(p: QuickPrepared, op: OpTimeline): Promise<FastTradeResult> {
+  private async fastPrepared(p: QuickPrepared, op: OpTimeline, limit?: SwapLimit): Promise<FastTradeResult> {
     // a swap restored after a restart: its quote is confirmed first (bounded wait); moved -> proved again (fallback)
     await (p as PreparedInternal<SwapResult>).verify?.()
-    const r = (await p.submitWith(op)) as SwapResult & { reproved: boolean }
+    const r = (await p.submitWith(op, limit)) as SwapResult & { reproved: boolean }
     return { ...r, viaTicket: false, path: r.reproved ? 'fallback' : 'prepared', reproved: r.reproved }
   }
 
@@ -2223,11 +2719,15 @@ export class SottoVaultWallet {
   /**
    * Spend `amount` of `token` from private notes to an adapter with proof-bound instructions (e.g. funding a one-time
    * Hyperliquid account: `spendToAdapter(plan.out.token, plan.vaultAmount, plan.elysiumBridge, plan.adapterData)`,
-   * see perpsFunding.ts). The relayer handles it as an adapter call (kind `swap`).
+   * see perpsFunding.ts). The relayer handles it as an adapter call (kind `swap`). `repeatOf`: what this one is for (its
+   * final recipient). One for something else is never taken for a second try; `adapterData` is new with every plan.
    */
-  async spendToAdapter(token: Address, amount: bigint, adapter: Address, adapterData: Hex, o: { allowVisibleFee?: boolean } = {}): Promise<Hex> {
+  async spendToAdapter(token: Address, amount: bigint, adapter: Address, adapterData: Hex, o: { allowVisibleFee?: boolean; repeatOf?: string; since?: number } = {}): Promise<Hex> {
+    const op = this.newOp('adapter')
+    op.mark('click')
     // a bridge / funding plan was shown with its fee: never switch the fee to the token without the user's yes
-    const h = await this.spend(token, amount, 'swap', (change) => change, { recipient: adapter, adapterData, noVisibleFee: !o.allowVisibleFee })
+    const h = await this.action(op, { kind: 'adapter', token, with: `${adapter}:${o.repeatOf ?? ''}`, amounts: [amount] }, { since: o.since }, () =>
+      this.spend(token, amount, 'swap', (change) => change, { recipient: adapter, adapterData, noVisibleFee: !o.allowVisibleFee }, op))
     await this.record({ time: Date.now(), type: 'withdraw', token: getAddress(token), amount: amount.toString(), hash: h, counterparty: adapter })
     return h
   }
@@ -2239,8 +2739,9 @@ export class SottoVaultWallet {
    * Notes for it are reserved until submit / cancel / expiry (default `ttlMs` 5 min).
    */
   prepareSend(token: Address, to: Recipient, amount: bigint, o: { ttlMs?: number } = {}): Prepared<TimedHash> {
+    let who: ShieldedAddress | undefined
     return this.prepared<TimedHash>('send', amount, o.ttlMs ?? PREPARED_TTL_MS, async (_h, owner) => {
-      const recipient = await this.resolve(to)
+      const recipient = (who = await this.resolve(to))
       const asset = assetOf(token)
       const built = await this.buildSpend(token, amount, 'transfer', (change) => [new Note({ recipient, amount, asset }), ...change], { reserve: owner })
       return {
@@ -2250,7 +2751,7 @@ export class SottoVaultWallet {
           return { hash, ...op.result() }
         },
       }
-    }, (op) => this.sendWith(op, token, to, amount))
+    }, (op) => this.sendWith(op, token, to, amount, {}, who), async () => sendId(token, (who ??= await this.resolve(to)), amount))
   }
 
   /**
@@ -2275,7 +2776,7 @@ export class SottoVaultWallet {
     }, (op) => (plan
       // the same rounded amount and the same (fresh) recipient as prepared
       ? this.withdrawWith(op, token, plan.amount, recipient, recipient ? o : { ...o, freshIndex: plan.freshIndex, gasDrop: plan.gasDrop })
-      : this.withdrawWith(op, token, amount, recipient, o)))
+      : this.withdrawWith(op, token, amount, recipient, o)), (used) => this.withdrawId(token, [amount, used], recipient))
   }
 
   /**
@@ -2284,18 +2785,22 @@ export class SottoVaultWallet {
    * (normal swap path, all routes) when the relayer rejects it before the send (the refused route is then skipped),
    * its deadline is within 60 s, or (unless `requoteOnBetter: false`) the QuoteBook has a quote for the same swap
    * better by more than half the slippage. Default `ttlMs` 2 min. `group`: prepared swaps of one group may share the
-   * WHYPE gas note (QuickTrades: the quick buy and the quick sell of one token).
+   * WHYPE gas note (QuickTrades: the quick buy and the quick sell of one token). `plan`: amount and fees of swapPlan
+   * (instead of `includeFee`). `atLeast`: the minimum a screen shows for that amount; the proof takes it over while the
+   * price allows it.
    */
   prepareSwap(
     tokenIn: Address, tokenOut: Address, amountIn: bigint,
-    o: { slippageBps?: number; routes?: Route[]; includeFee?: boolean; sellAll?: boolean; ttlMs?: number; group?: string; requoteOnBetter?: boolean } = {},
+    o: { slippageBps?: number; routes?: Route[]; includeFee?: boolean; sellAll?: boolean; ttlMs?: number; group?: string; requoteOnBetter?: boolean; plan?: boolean; atLeast?: { amountIn: bigint; minOut: bigint } } = {},
   ): Prepared<SwapResult> {
     const first = o.includeFee ? amountIn : this.exitAmount(tokenIn, amountIn)
     let persist: { route: Route; quotedAt: number; requested: bigint } | undefined
     const p = this.prepared<SwapResult>('swap', first, o.ttlMs ?? PREPARED_SWAP_TTL_MS, async (h, owner) => {
       const slip = BigInt(o.slippageBps ?? 300)
-      const a = await this.swapAmount(tokenIn, amountIn, o.includeFee, o.group, true)
+      const plan = o.plan ? await this.swapPlan(tokenIn, amountIn, { own: true, group: o.group }) : undefined
+      const a = plan ? { amount: plan.amountIn, unrounded: amountIn } : await this.swapAmount(tokenIn, amountIn, o.includeFee, o.group, true)
       h.amountIn = a.amount
+      h.plan = plan
       const { routes, entry } = await this.swapRoutes(tokenIn, tokenOut, a.amount, a.amount !== a.unrounded ? undefined : o.routes)
       const route = routes[0]
       if (!route) throw new Error('no route for this pair')
@@ -2304,9 +2809,10 @@ export class SottoVaultWallet {
       h.quotedAt = entry?.at ?? Date.now()
       this.emit({ stage: 'route', description: route.description })
       // calldata built now with a full deadline (a book-prebuilt one may be about to expire)
-      const { adapter, adapterData, deadline, minOut } = await this.swapOrder(route, tokenOut, slip)
+      const floor = o.atLeast?.amountIn === a.amount && route.amountOut >= o.atLeast.minOut ? o.atLeast.minOut : undefined
+      const { adapter, adapterData, deadline, minOut } = await this.swapOrder(route, tokenOut, slip, undefined, floor)
       h.minOut = minOut
-      const built = await this.buildSpend(tokenIn, a.amount, 'swap', (change) => change, { recipient: adapter, adapterData, reserve: owner, group: o.group })
+      const built = await this.buildSpend(tokenIn, a.amount, 'swap', (change) => change, { recipient: adapter, adapterData, reserve: owner, group: o.group, ...(plan ? { cap: this.startCap(plan.cap) } : {}) })
       /** the book's current best quote for this swap moved by more than half the slippage (+1: better, -1: worse) */
       const moved = (): number => {
         const e = this.quotes.get(tokenIn, tokenOut, a.amount, 'swap')
@@ -2331,7 +2837,9 @@ export class SottoVaultWallet {
           return { hash, route, amountIn: a.amount, ...op.result() }
         },
       }
-    }, (op) => this.swapWith(op, tokenIn, tokenOut, amountIn, { ...o, routes: undefined }), { group: o.group })
+    }, (op, limit) => (limit
+      ? this.swapWith(op, tokenIn, tokenOut, limit.amountIn, { slippageBps: o.slippageBps, sellAll: o.sellAll, ...exactly(limit) })
+      : this.swapWith(op, tokenIn, tokenOut, amountIn, { ...o, ...(o.plan ? { includeFee: !isAddressEqual(tokenIn, this.dep.WHYPE) } : {}), routes: undefined })), (used, limit) => swapId(tokenIn, tokenOut, amountIn, used, limit?.amountIn), { group: o.group })
     const slippageBps = o.slippageBps ?? 300
     return Object.assign(p, {
       snapshot: (): PersistedQuickSwap | undefined => {
@@ -2374,7 +2882,7 @@ export class SottoVaultWallet {
 
   private prepared<R extends { hash: Hex }>(
     kind: PreparedKind, amountIn: bigint, ttlMs: number,
-    prepare: (h: { amountIn: bigint; amountOut?: bigint; minOut?: bigint; route?: string; quotedAt?: number }, owner: string) => Promise<{
+    prepare: (h: { amountIn: bigint; amountOut?: bigint; minOut?: bigint; route?: string; quotedAt?: number; plan?: SwapPlan }, owner: string) => Promise<{
       built: BuiltSpend
       finish(hash: Hex, op: OpTimeline): Promise<R>
       check?(): string | undefined
@@ -2383,14 +2891,16 @@ export class SottoVaultWallet {
       /** swaps: the route (a refusal of it marks it bad for this pair) */
       swap?: { tokenIn: Address; tokenOut: Address; route: Route }
     }>,
-    normal: (op: OpTimeline) => Promise<R>,
+    normal: (op: OpTimeline, limit?: SwapLimit) => Promise<R>,
+    /** what a later action has to be for it to count as this one again */
+    idOf: (amountIn: bigint, limit?: SwapLimit) => ActionId | Promise<ActionId>,
     po: { group?: string } = {},
   ): PreparedInternal<R> {
     let state: PreparedState = 'preparing'
     let timer: ReturnType<typeof setTimeout> | undefined
     let built: BuiltSpend | undefined
     let ready_: Awaited<ReturnType<typeof prepare>> | undefined
-    const h: { id: string; kind: PreparedKind; amountIn: bigint; amountOut?: bigint; minOut?: bigint; route?: string; quotedAt?: number; expiresAt: number } = {
+    const h: { id: string; kind: PreparedKind; amountIn: bigint; amountOut?: bigint; minOut?: bigint; route?: string; quotedAt?: number; plan?: SwapPlan; expiresAt: number } = {
       id: new OpTimeline(`prepared-${kind}`).id, kind, amountIn, expiresAt: Date.now() + ttlMs,
     }
     const owner = `${po.group ?? ''}#${h.id}`
@@ -2415,7 +2925,8 @@ export class SottoVaultWallet {
       const r = await prepare(h, owner)
       await rootWin
       built = r.built
-      if ((state as PreparedState) === 'cancelled') {
+      // it ended while the proof was made (cancelled, or its submit() stopped before it needed the proof): notes are free
+      if ((state as PreparedState) !== 'preparing' && (state as PreparedState) !== 'submitting') {
         release()
         throw new Error('cancelled')
       }
@@ -2443,33 +2954,48 @@ export class SottoVaultWallet {
       if (Date.now() >= h.expiresAt) return 'it expired'
       return self.preparedInvalid(ready_.built) ?? ready_.check?.()
     }
-    const submitWith = async (op: OpTimeline): Promise<R & { reproved: boolean; retryReason?: string }> => {
+    /** why this proof is outside what the user was shown, or undefined */
+    const outside = (r: Awaited<ReturnType<typeof prepare>>, l?: SwapLimit): string | undefined => {
+      if (!l || !r.swap) return undefined
+      const feeOf = (token: Address, fee: bigint) => (isAddressEqual(token, r.swap!.tokenIn) ? fee : 0n)
+      const { fee, feeToken } = r.built
+      if (!isAddressEqual(feeToken, r.swap.tokenIn) && (fee > l.cap.fee || !isAddressEqual(feeToken, l.cap.feeToken))) return 'its fee is not within what was shown'
+      if (h.amountIn + feeOf(r.built.feeToken, r.built.fee) > l.amountIn + feeOf(l.cap.feeToken, l.cap.fee)) return 'it takes more than what was shown'
+      return (h.minOut ?? 0n) < l.minOut ? 'its minimum is below what was shown' : undefined
+    }
+    /** take it for the click, at once (from here on nobody can cancel it); true when it had expired */
+    const begin = (): boolean => {
       if (state === 'cancelled') throw new Error('this prepared transaction was cancelled')
       if (state === 'submitting' || state === 'submitted') throw new Error('this prepared transaction was already submitted')
       const expired = state === 'expired'
       state = 'submitting'
       if (timer) clearTimeout(timer)
+      return expired
+    }
+    const submitWith = async (op: OpTimeline, limit?: SwapLimit, expired = begin()): Promise<R & { reproved: boolean; retryReason?: string }> => {
       const again = async (reason: string) => {
         release()
         op.retry(`prepared ${kind}: ${reason}`)
         self.emit({ stage: 'retrying', reason: `prepared ${kind}: ${reason}; proving again` })
-        return { ...(await normal(op)), reproved: true }
+        return { ...(await normal(op, limit)), reproved: true }
       }
       try {
         let r: Awaited<typeof run> | undefined
         try {
           r = await run
         } catch {}
-        const reason = !r ? 'preparing failed' : expired || Date.now() >= h.expiresAt ? 'it expired' : self.preparedInvalid(r.built) ?? r.check?.()
+        const reason = !r ? 'preparing failed' : expired || Date.now() >= h.expiresAt ? 'it expired' : self.preparedInvalid(r.built) ?? (excludesAll(r.built.tx.args.inputNullifiers, op.earlier) ? r.check?.() ?? outside(r, limit) : 'it could land next to the order refused before')
         if (!r || reason) return await again(reason ?? 'invalid')
         op.mark('proof-ready')
+        op.quotedOut = r.swap?.route.amountOut
         let hash: Hex
         try {
           hash = await self.relay(r.built.tx, r.built.spent, r.built.gasDropTo, op)
         } catch (e) {
           // refused before the send (simulation, stale root, fee, notes in flight): one fresh try on the normal path,
-          // with a fresh fee table, without the refused route and (when the notes were refused) other notes
-          if (op.hash || !isPreSendRejection(e)) throw e
+          // with a fresh fee table, without the refused route. The relayer has this proof, so the new one excludes it
+          // (op.earlier), unless the notes turn out to be spent by somebody else: then it uses others
+          if (op.hash || op.calledOff || !isPreSendRejection(e)) throw e
           await self.afterRefusal(e, r.built.spent, r.swap)
           return await again(`the relayer refused it: ${retryReasonOf(e)}`)
         } finally {
@@ -2505,6 +3031,9 @@ export class SottoVaultWallet {
       get quotedAt() {
         return h.quotedAt
       },
+      get plan() {
+        return h.plan
+      },
       get expiresAt() {
         return h.expiresAt
       },
@@ -2529,10 +3058,16 @@ export class SottoVaultWallet {
         if (timer) clearTimeout(timer)
         release()
       },
-      submit() {
+      async submit(limit, o = {}) {
         const op = self.newOp(kind)
         op.mark('click')
-        return submitWith(op)
+        const expired = begin()
+        try {
+          return await self.action(op, await idOf(h.amountIn, limit), { since: o.since }, () => submitWith(op, limit, expired))
+        } finally {
+          state = 'submitted'
+          release()
+        }
       },
       submitWith,
       get built() {
@@ -2633,7 +3168,7 @@ export class SottoVaultWallet {
           return { hash, route, amountIn, ...op.result() }
         },
       }
-    }, (op) => this.swapWith(op, tokenIn, tokenOut, BigInt(rec.requested), { slippageBps: rec.slippageBps, includeFee: rec.includeFee, sellAll: rec.sellAll }), { group: rec.group })
+    }, (op, limit) => this.swapWith(op, tokenIn, tokenOut, limit?.amountIn ?? BigInt(rec.requested), { slippageBps: rec.slippageBps, sellAll: rec.sellAll, ...(limit ? exactly(limit) : { includeFee: rec.includeFee }) }), (used, limit) => swapId(tokenIn, tokenOut, BigInt(rec.requested), used, limit?.amountIn), { group: rec.group })
     try {
       await p.ready
     } catch {
@@ -2762,10 +3297,13 @@ export class SottoVaultWallet {
     })
   }
 
-  private async merge(token: Address, a: Note, b: Note, all: Note[], leaves: bigint[], priority: 'click' | 'background' = 'background'): Promise<Hex> {
+  private async merge(token: Address, a: Note, b: Note, all: Note[], leaves: bigint[], priority: 'click' | 'background' = 'background', noVisibleFee = false, answerMs?: number, cap?: SpendCap, mayRelay?: () => Promise<void>): Promise<Hex> {
+    // every try spends a and b: at most one can land
     for (let attempt = 1; ; attempt++) {
       try {
-        const h = await this.mergeOnce(token, a, b, all, leaves, priority)
+        const { hash: h, fee } = await this.mergeOnce(token, a, b, all, leaves, priority, noVisibleFee, answerMs, cap, mayRelay)
+        // one of the tries went through: one fee
+        if (cap) cap.fee -= fee
         await this.record({ time: Date.now(), type: 'merge', token: getAddress(token), amount: (a.amount + b.amount).toString(), hash: h })
         return h
       } catch (e) {
@@ -2776,8 +3314,11 @@ export class SottoVaultWallet {
     }
   }
 
-  private async mergeOnce(token: Address, a: Note, b: Note, all: Note[], leaves: bigint[], priority: 'click' | 'background' = 'background'): Promise<Hex> {
-    const plan = (await this.gasPlan(token, 'transfer', [a, b], all)) ?? { gasFee: 0n, fee: await this.fee(token, 'transfer') }
+  private async mergeOnce(token: Address, a: Note, b: Note, all: Note[], leaves: bigint[], priority: 'click' | 'background' = 'background', noVisibleFee = false, answerMs?: number, cap?: SpendCap, mayRelay?: () => Promise<void>): Promise<{ hash: Hex; fee: bigint }> {
+    const gas = cap && !isAddressEqual(cap.feeToken, this.dep.WHYPE) ? null : await this.gasPlan(token, 'transfer', [a, b], all)
+    if (!gas && noVisibleFee) throw Object.assign(new Error('No free private HYPE for the relayer fee of merging notes'), { code: 'FEE_TOKEN_VISIBLE' })
+    const plan = gas ?? { gasFee: 0n, fee: await this.fee(token, 'transfer') }
+    const fee = cap ? this.withinCap(cap, token, plan) : 0n
     if (plan.fee > 0n) this.feeVisible(token)
     // the fee comes out of the two notes when there is no separate gas note: they must be worth more than it
     if (a.amount + b.amount <= plan.fee) throw new Error('these notes are together worth less than the relayer fee: merging them would lose money')
@@ -2792,10 +3333,10 @@ export class SottoVaultWallet {
         fee: plan.fee, gasInput: plan.gasInput, gasFee: plan.gasFee, owner: this.keys,
         relayer, artifacts: this.artifacts, priority,
       })
-      return this.relay(tx, inputs)
+      return this.relay(tx, inputs, undefined, mayRelay && { mark() {}, beforeRelay: mayRelay }, answerMs)
     }
     // a merge right before a spend (the click path) is not upkeep: it runs as it is
-    return priority === 'background' ? this.holding(inputs, run) : run()
+    return { hash: await (priority === 'background' ? this.holding(inputs, run) : run()), fee }
   }
 
   private feeVisible(token: Address) {
@@ -2806,16 +3347,24 @@ export class SottoVaultWallet {
   /** Spend `amount` (+ relayer fee) of `token`. Picks 1-2 notes, merging first if two are not enough. */
   private async spend(
     token: Address, amount: bigint, kind: VaultKind, outputs: (change: Note[]) => Note[],
-    o: { recipient?: Address; adapterData?: Hex; gasDrop?: boolean; avoid?: Set<string>; noVisibleFee?: boolean; noPreempt?: boolean; inputs?: Note[] },
-    op?: OpLike,
+    o: { recipient?: Address; adapterData?: Hex; gasDrop?: boolean; avoid?: Set<string>; noVisibleFee?: boolean; noPreempt?: boolean; inputs?: Note[]; background?: boolean; cap?: SpendCap },
+    // without a timeline the action still has to remember what it handed out
+    op: OpLike = new OpTimeline('spend'),
     swap?: { tokenIn: Address; tokenOut: Address; route: Route },
   ): Promise<Hex> {
     for (let attempt = 1; ; attempt++) {
       try {
         return await this.spendOnce(token, amount, kind, outputs, o, op, swap)
       } catch (e) {
-        if (!isStaleRoot(e) || attempt >= MAX_PROOF_ATTEMPTS || op?.hash) throw e
-        op?.retry?.(e)
+        if (e instanceof LandedEarlier) {
+          const blockNumber = BigInt(e.blockNumber ?? 0)
+          op.receipt = true
+          op.mark('included', { hash: e.hash, ...(blockNumber ? { blockNumber } : {}) })
+          this.emit({ stage: 'included', hash: e.hash, blockNumber })
+          return e.hash
+        }
+        if (!isStaleRoot(e) || attempt >= MAX_PROOF_ATTEMPTS || op.hash || op.calledOff) throw e
+        op.retry?.(e)
         this.emit({ stage: 'retrying', reason: 'the proof expired (busy vault): building a fresh one' })
       }
     }
@@ -2823,16 +3372,17 @@ export class SottoVaultWallet {
 
   private async spendOnce(
     token: Address, amount: bigint, kind: VaultKind, outputs: (change: Note[]) => Note[],
-    o: { recipient?: Address; adapterData?: Hex; gasDrop?: boolean; avoid?: Set<string>; inputs?: Note[] },
-    op?: OpLike,
+    o: { recipient?: Address; adapterData?: Hex; gasDrop?: boolean; avoid?: Set<string>; inputs?: Note[]; background?: boolean; cap?: SpendCap },
+    op: OpLike,
     swap?: { tokenIn: Address; tokenOut: Address; route: Route },
   ): Promise<Hex> {
-    const b = await this.buildSpend(token, amount, kind, outputs, o)
-    op?.mark('proof-ready')
+    const b = await this.buildSpend(token, amount, kind, outputs, { ...o, op })
+    op.mark('proof-ready')
+    if (swap) op.quotedOut = swap.route.amountOut
     try {
       return await this.relay(b.tx, b.spent, b.gasDropTo, op)
     } catch (e) {
-      if (!op?.hash && isPreSendRejection(e)) await this.afterRefusal(e, b.spent, swap)
+      if (!op.hash && !op.calledOff && isPreSendRejection(e)) await this.afterRefusal(e, b.spent, swap)
       throw e
     }
   }
@@ -2850,6 +3400,29 @@ export class SottoVaultWallet {
    * also another device of the same seed, splits off and waits on); any note last (spending a ticket note only
    * kills that ticket).
    */
+  /**
+   * What became of the transactions this action handed out before? Only asked about one whose note is spent as far as the
+   * indexer knows (so a refused route costs no request); decided by a receipt of the own RPC. Dead ones are forgotten;
+   * throws LandedEarlier when one is on chain, EARLIER_LANDED (once, whatever its age) when that one is from an earlier
+   * try of the user.
+   */
+  private async judgeEarlier(op: OpLike): Promise<void> {
+    const look = this.outcomes()
+    for (const e of [...(op.earlier ?? [])]) {
+      if (!e.commitments || !this.indexer.spentLocal(this.vault, e.nullifiers).some(Boolean)) continue
+      const x = await look({ nullifiers: e.nullifiers, commitments: e.commitments, ...(e.order ? { order: e.order } : {}) }).catch(() => null)
+      // one that its own action reported as done is no news: the same action again is a new one
+      if (x?.status === 'landed' && !e.told) {
+        if (e.triedAt === undefined) throw new LandedEarlier(x.hash, x.blockNumber)
+        throw Object.assign(new Error(`your earlier try went through (${x.hash}): no second one was made. Do it again if you want another one`), { code: 'EARLIER_LANDED', hash: x.hash })
+      }
+      if (x && x.status !== 'open') op.earlier = op.earlier!.filter((y) => y !== e)
+    }
+  }
+
+  /** how long an action waits, once, for a transaction of another device that holds its notes */
+  private earlierWaitMs = 15_000
+
   /**
    * Cancel the background preparations that hold the smallest WHYPE note able to pay a `kind` fee (never a ticket's
    * note, never one in flight). True when such a note was freed.
@@ -2881,14 +3454,109 @@ export class SottoVaultWallet {
     return { via: 'token', fee: await this.fee(token, kind), feeToken: getAddress(token) }
   }
 
+  /**
+   * feePreview for spending `amount`, with the merges it needs first (one transaction spends at most two notes): `fee` is
+   * all of them together. `short`: the notes cannot pay it. Counted on the local notes; SendOptions.cap enforces it.
+   * `local`: no sync first; 'free' = without any note a prepared transaction holds, 'gas' = only WHYPE notes for the fee
+   * may be held by one (the default), 'all' = any note may be,
+   * and refused ones count too: the repeat of an open action spends them.
+   */
+  async spendPreview(token: Address, kind: VaultKind, amount: bigint, o: { local?: 'free' | 'gas' | 'all'; group?: string } = {}): Promise<{ via: 'gas-note' | 'token'; fee: bigint; feeToken: Address; merges: number; short?: boolean }> {
+    const whype = getAddress(this.dep.WHYPE)
+    const isW = isAddressEqual(token, whype)
+    const local = () => {
+      const every = this.localUnspent().sort(byAmountDesc)
+      const all = o.local === 'all' ? every : this.free(every, o.group)
+      return { notes: all.filter((n) => n.asset === assetOf(token)), all, known: o.local === 'free' ? all : every }
+    }
+    const [gasFee, gasMerge, { notes, all, known }] = await Promise.all([
+      this.fee(whype, kind), this.fee(whype, 'transfer'),
+      o.local ? local() : Promise.all([this.spendable(token), this.allNotes({ cached: true })]).then(([s, k]) => ({ notes: s.notes, all: s.all, known: k.notes })),
+    ])
+    type N = { amount: bigint }
+    const desc = (ns: N[]) => [...ns].sort((a, b) => (a.amount > b.amount ? -1 : a.amount < b.amount ? 1 : 0))
+    const least = (ns: N[], need: bigint, not: N[] = []) => desc(ns).reverse().find((n) => n.amount >= need && !not.includes(n))
+    const pick = (ns: N[], need: bigint) => {
+      const one = least(ns, need)
+      return one ? [one] : ns.length >= 2 && ns[0].amount + ns[1].amount >= need ? [ns[0], ns[1]] : null
+    }
+    /** how many merges until it can be paid; null = never. With a gas note each fee comes out of one */
+    const merges = (byGasNote: boolean, fee: bigint, mergeFee: bigint): number | null => {
+      let ns: N[] = desc(notes)
+      // a gas note a background preparation holds is taken back for a user's action
+      const gasNotes = known.filter((n) => n.asset === assetOf(whype) && !this.isReserved(n) && !this.pending.has(n.commitment.toString()))
+      let gas: N[] = isW ? ns : gasNotes
+      for (let m = 0; m <= notes.length; m++) {
+        if (!byGasNote) {
+          if (pick(ns, amount + fee)) return m
+        } else {
+          const keep = isW && ns.length > 1 ? least(gas, fee) : undefined
+          for (const c of keep ? [ns.filter((n) => n !== keep), ns] : [ns]) {
+            const ins = pick(c, amount)
+            if (ins && least(gas, fee, ins)) return m
+          }
+        }
+        if (ns.length < 3) return null
+        const [, b, c] = ns
+        const payer = byGasNote ? least(gas, mergeFee, [b, c]) : undefined
+        const one: N = { amount: b.amount + c.amount - (byGasNote ? 0n : mergeFee) }
+        if ((byGasNote && !payer) || one.amount <= 0n) return null
+        const rest: N = { amount: payer ? payer.amount - mergeFee : 0n }
+        const paid = (xs: N[]) => xs.map((n) => (n === payer ? rest : n))
+        ns = desc([...paid(ns.filter((n) => n !== b && n !== c)), one])
+        gas = isW ? ns : paid(gas)
+      }
+      return null
+    }
+    const g = merges(true, gasFee, gasMerge)
+    if (g !== null) return { via: 'gas-note', fee: gasFee + BigInt(g) * gasMerge, feeToken: whype, merges: g }
+    const p = await this.feePreview(token, kind)
+    if (all.length === 0) return { ...p, merges: 0, short: true }
+    const [fee, mergeFee] = await Promise.all([this.fee(token, kind), this.fee(token, 'transfer')])
+    const t = merges(false, fee, mergeFee)
+    const via = { via: 'token' as const, feeToken: getAddress(token) }
+    return t === null ? { ...via, fee, merges: 0, short: true } : { ...via, fee: fee + BigInt(t) * mergeFee, merges: t }
+  }
+
+  /** the call's own copy of the cap (its merges are taken off it), and a fresh fee table: a stale one would be refused */
+  private startCap(cap: SpendCap): SpendCap {
+    if (!cap.cached) this.relayer.dropFeeCache()
+    return { ...cap }
+  }
+
+  /** the fee of `plan`, or SPEND_OVER_CAP before anything is proved */
+  private withinCap(cap: SpendCap, token: Address, plan: FeePlan): bigint {
+    const [fee, paidIn] = plan.gasInput ? [plan.gasFee, this.dep.WHYPE] : [plan.fee, token]
+    if (fee > cap.fee || !isAddressEqual(paidIn, cap.feeToken)) throw overCap('the relayer fee is higher or paid in another token')
+    return fee
+  }
+
   private async buildSpend(
     token: Address, amount: bigint, kind: VaultKind, outputs: (change: Note[]) => Note[],
-    o: { recipient?: Address; adapterData?: Hex; gasDrop?: boolean; reserve?: string; group?: string; avoid?: Set<string>; noVisibleFee?: boolean; noPreempt?: boolean; inputs?: Note[] },
+    o: { recipient?: Address; adapterData?: Hex; gasDrop?: boolean; reserve?: string; group?: string; avoid?: Set<string>; noVisibleFee?: boolean; noPreempt?: boolean; inputs?: Note[]; background?: boolean; op?: OpLike; cap?: SpendCap },
   ): Promise<BuiltSpend> {
     const avoid = o.avoid ?? new Set<string>()
     const notAvoided = (ns: Note[]) => (avoid.size ? ns.filter((n) => !avoid.has(n.commitment.toString())) : ns)
     // a background preparation does not wait for a sync in flight (start-up): see allNotes({ cached })
     let { notes, all, leaves } = await this.spendable(token, o.group, { cached: !!o.reserve })
+    if (o.op?.earlier?.length) {
+      const op = o.op
+      const busy = () => op.earlier!.some((e) => e.busy)
+      const until = busy() && !op.waited ? Date.now() + this.earlierWaitMs : 0
+      if (until) op.waited = true
+      const open = op.earlier!.length
+      await this.judgeEarlier(op)
+      // refused because another device of this wallet spends these notes: once that landed, the proof the relayer has is
+      // dead and other notes are safe. Until then other notes could pay a second time
+      if (busy() && Date.now() < until) this.emit({ stage: 'retrying', reason: 'these notes are in another transaction: waiting for it' })
+      for (let ms = 150; busy() && Date.now() < until; ms = Math.min(1_000, ms * 1.5)) {
+        await sleep(Math.min(ms, until - Date.now()))
+        await this.indexer.syncNullifiers(this.vault).catch(() => {})
+        await this.judgeEarlier(op)
+      }
+      if (until || op.earlier!.length < open) ({ notes, all, leaves } = await this.spendable(token, o.group))
+    }
+    const earlier = o.op?.earlier ?? []
     notes = notAvoided(notes)
     all = notAvoided(all)
     const isW = isAddressEqual(token, this.dep.WHYPE)
@@ -2915,19 +3583,21 @@ export class SottoVaultWallet {
       return null
     }
     let preempted = false
+    // the confirmed fee is in the token itself (no gas note can pay all of it): then all of it is
+    const capInToken = !!o.cap && !isAddressEqual(o.cap.feeToken, this.dep.WHYPE)
     const choose = async (): Promise<{ ins: Note[]; plan: FeePlan } | null> => {
       // WHYPE: keep the gas note out of the main inputs when the others are enough (hardening: the gas note survives)
       const cands = isW ? this.mainNotes(token, notes, all) : notes
       for (const c of isW && cands.length !== notes.length ? [cands, notes] : [notes]) {
         const ins = pick(c, amount)
         if (!ins) continue
-        const plan = await this.gasPlan(token, kind, ins, all)
+        const plan = capInToken ? null : await this.gasPlan(token, kind, ins, all)
         if (plan) return { ins, plan }
       }
       // a user's action (not a background preparation): a WHYPE gas note held only by a background preparation (a
       // prepared quick trade / form) is taken back for it, instead of revealing the token (mainnet 2026-12-02: a
       // HyperEVM send paid its fee in USDC while 0.13 private WHYPE sat in a prepared quick buy)
-      if (!o.reserve && !o.noPreempt && !preempted) {
+      if (!o.reserve && !o.noPreempt && !preempted && !capInToken) {
         preempted = true
         if (await this.preemptGasNote(kind)) {
           ;({ notes, all, leaves } = await this.spendable(token, o.group))
@@ -2938,6 +3608,8 @@ export class SottoVaultWallet {
       }
       // no free gas note: the fee would come from the main notes and reveal the token
       if (o.noVisibleFee) {
+        // upkeep whose amount is in three or more notes: merged first (below), the fee of that from a gas note as well
+        if ((o.background || o.cap) && !pick(notes, amount)) return null
         throw Object.assign(new Error('No free private HYPE for the relayer fee: paying it in this token would make the token visible. Add a little private HYPE, or confirm paying the fee in this token.'), { code: 'FEE_TOKEN_VISIBLE' })
       }
       const f = await mainFeeOf()
@@ -2956,14 +3628,17 @@ export class SottoVaultWallet {
         return this.heldByOthers(k, o.group) || this.pending.has(k)
       })
     // given inputs (withdrawAll): exactly these notes, the fee from them, no gas note
-    let c = o.inputs
+    const given = !!o.inputs && excludesAll(o.inputs.map((n) => toHex(n.nullifier)), earlier)
+    let c = earlier.length && !given
+      ? await this.chooseConflicting(token, amount, kind, earlier, { all, pick, noVisibleFee: !!o.noVisibleFee, takeBack: !o.noPreempt, mainFeeOf, feeInToken: capInToken })
+      : o.inputs
       ? await (async () => {
           const f = await mainFeeOf()
           if (f === null) throw (mainFeeErr ?? new Error('the relayer cannot price this token'))
           return { ins: o.inputs!, plan: { gasFee: 0n, fee: f } as FeePlan }
         })()
       : await choose()
-    for (let again = 0; c && taken(c) && again < 3; again++) {
+    for (let again = 0; c && taken(c) && again < 3 && !earlier.length; again++) {
       notes = this.free(notes, o.group).filter((n) => !this.pending.has(n.commitment.toString()))
       all = this.free(all, o.group).filter((n) => !this.pending.has(n.commitment.toString()))
       c = await choose()
@@ -2978,9 +3653,10 @@ export class SottoVaultWallet {
       if (notes[1].amount + notes[2].amount <= (await this.fee(token, 'transfer').catch(() => 0n))) {
         throw new Error('insufficient private balance (the rest is in notes smaller than a relayer fee: use withdrawAll to empty the wallet)')
       }
+      if (o.cap && --o.cap.merges < 0) throw overCap('more notes have to be merged first')
       if (step === 1) this.warn({ code: 'MERGE_AT_SPEND', level: 'info', token, message: 'Notes were merged right before this spend: run the background upkeep (maintain) so trades never wait.' })
       this.emit({ stage: 'merging', token, step, of: Math.max(step, notes.length - 2) })
-      await this.merge(token, notes[1], notes[2], all, leaves, o.reserve ? 'background' : 'click')
+      await this.merge(token, notes[1], notes[2], all, leaves, o.reserve || o.background ? 'background' : 'click', (o.background || !!o.cap) && o.noVisibleFee, o.op?.answerMs, o.cap, o.op?.mayRelay)
       ;({ notes, all, leaves } = await this.spendable(token, o.group))
       notes = notAvoided(notes)
       all = notAvoided(all)
@@ -2988,6 +3664,7 @@ export class SottoVaultWallet {
       if (c && taken(c)) c = null
     }
     const { ins, plan } = c
+    if (o.cap) this.withinCap(o.cap, token, plan)
     if (plan.fee > 0n) this.feeVisible(token)
     const need = amount + plan.fee
     const have = ins.reduce((s, n) => s + n.amount, 0n)
@@ -3016,7 +3693,7 @@ export class SottoVaultWallet {
         tree: this.treeCache.treeFor(leaves), token, inputs: ins, outputs: outputs(change),
         fee: plan.fee, gasInput: plan.gasInput, gasFee: plan.gasFee, owner: this.keys,
         relayer, recipient: o.recipient, adapterData: o.adapterData, artifacts: this.artifacts,
-        priority: o.reserve ? 'background' : 'click',
+        priority: o.reserve || o.background ? 'background' : 'click',
       })
       return {
         tx, spent, gasDropTo: o.gasDrop && o.recipient ? o.recipient : undefined,
@@ -3027,6 +3704,57 @@ export class SottoVaultWallet {
       if (o.reserve) this.releaseNotes(keys, o.reserve)
       throw e
     }
+  }
+
+  /**
+   * The notes of a retry: one note that EVERY earlier transaction of this payment spends (each retry is chosen like this,
+   * so there is one as long as none of them landed) plus what else the amount needs. It is used although the relayer
+   * refused it a moment ago; a background preparation that holds it gives it back.
+   */
+  private async chooseConflicting(
+    token: Address, amount: bigint, kind: VaultKind, earlier: readonly EarlierSpend[],
+    x: { all: Note[]; pick(c: Note[], need: bigint): Note[] | null; noVisibleFee: boolean; takeBack: boolean; mainFeeOf(): Promise<bigint | null>; /** the confirmed fee is in the token: no gas note */ feeInToken: boolean },
+  ): Promise<{ ins: Note[]; plan: FeePlan }> {
+    const sets = earlier.map((e) => new Set(e.nullifiers.map((n) => n.toLowerCase())))
+    const { notes: known } = await this.allNotes({ cached: true })
+    const common = known.filter((n) => sets.every((s) => s.has(toHex(n.nullifier).toLowerCase())))
+    const asset = assetOf(token)
+    const w = assetOf(this.dep.WHYPE)
+    const key = (n: Note) => n.commitment.toString()
+    // what the earlier ones used (the relayer may have refused it a moment ago) next to what is free anyway
+    const used = known.filter((n) => sets.some((s) => s.has(toHex(n.nullifier).toLowerCase())))
+    const add = (free: Note[]) => [...free, ...used.filter((u) => !free.some((f) => f.commitment === u.commitment) && !this.prepReserved.has(key(u)) && !this.pending.has(key(u)))].sort(byAmountDesc)
+    for (const n of [...common.filter((c) => c.asset === asset), ...common.filter((c) => c.asset !== asset)]) {
+      if (x.takeBack) for (const owner of [...(this.prepOwners.get(key(n)) ?? [])]) this.prepCancel.get(owner)?.()
+      if (this.prepReserved.has(key(n)) || this.pending.has(key(n))) continue
+      const all = add(x.all)
+      const others = all.filter((o) => o.asset === asset && o.commitment !== n.commitment)
+      // a second note that covers the rest: one of the earlier ones, else the smallest (a ticket's note last)
+      const withNote = (need: bigint): Note[] | null => {
+        if (n.amount >= need) return [n]
+        const asc = [...others].reverse()
+        const rest = [asc.filter((o) => used.includes(o)), asc.filter((o) => !this.isReserved(o)), asc]
+        const second = rest.map((c) => c.find((o) => n.amount + o.amount >= need)).find((o) => o)
+        return second ? [n, second] : null
+      }
+      if (n.asset === asset) {
+        const ins = withNote(amount)
+        const plan = ins && !x.feeInToken && (await this.gasPlan(token, kind, ins, all))
+        if (ins && plan) return { ins, plan }
+        if (ins && !x.noVisibleFee) {
+          const f = await x.mainFeeOf()
+          const paying = f === null ? null : withNote(amount + f)
+          if (f !== null && paying) return { ins: paying, plan: { gasFee: 0n, fee: f } }
+        }
+      }
+      if (n.asset === w && !x.feeInToken) {
+        // the earlier ones share their gas note: it pays this one too
+        const ins = x.pick(others, amount)
+        const gasFee = await this.fee(this.dep.WHYPE, kind)
+        if (ins && n.amount >= gasFee) return { ins, plan: { gasInput: n, gasFee, fee: 0n } }
+      }
+    }
+    throw Object.assign(new Error('an earlier transaction of this payment may still land and its notes are not free right now: no other one was made, try again in a moment'), { code: 'EARLIER_NOTES_BUSY' })
   }
 
   private relayerAddr?: Address
@@ -3075,13 +3803,13 @@ export class SottoVaultWallet {
   }
 
   /** submit, wait for inclusion, then apply the receipt locally (the next trade can use the new notes at once) */
-  private async relay(tx: Awaited<ReturnType<typeof buildVaultTransaction>>, spentNotes: Note[], gasDropTo?: Address, op?: OpLike): Promise<Hex> {
+  private async relay(tx: Awaited<ReturnType<typeof buildVaultTransaction>>, spentNotes: Note[], gasDropTo?: Address, op?: OpLike, answerMs = op?.answerMs): Promise<Hex> {
     return this.relayCore(async () => {
       // streamed: the relayer answers when it has sent the transaction and again at inclusion, on this one request
-      const r = await this.relayer.submitVaultStream(tx.args, tx.extData, { gasDrop: !!gasDropTo })
+      const r = await this.relayer.submitVaultStream(tx.args, tx.extData, { gasDrop: !!gasDropTo, ...(answerMs ? { timeoutMs: answerMs } : {}) })
       if (gasDropTo && r.gasDrop) this.emit({ stage: 'gas-drop', recipient: gasDropTo, amount: BigInt(r.gasDrop) })
       return r
-    }, spentNotes.map((n) => n.commitment), spentNotes.map((n) => toHex(n.nullifier)), op)
+    }, spentNotes.map((n) => n.commitment), spentNotes.map((n) => toHex(n.nullifier)), op, { nullifiers: [...tx.args.inputNullifiers], commitments: [...tx.args.outputCommitments] })
   }
 
   /**
@@ -3094,29 +3822,84 @@ export class SottoVaultWallet {
    * poll. At that moment progress `{ stage: 'included' }` + mark `included` fire (the UI can show the trade); the own
    * receipt is then read at once (it should exist: the relayer just saw the block) with the same bounded polling
    * (`receiptTimeoutMs`), and mark `confirmed` follows once it is applied.
+   *
+   * `proof`: the fingerprints of the transaction. From the moment it is handed over it stays with the action
+   * (`op.earlier`): a relayer that refuses a proof may keep it and submit it later.
    */
-  private async relayCore(submit: () => Promise<SubmitAnswer>, commitments: bigint[], nullifiers: Hex[], op?: OpLike): Promise<Hex> {
+  private async relayCore(submit: () => Promise<SubmitAnswer>, commitments: bigint[], nullifiers: Hex[], op?: OpLike, proof: SpendFingerprints = { nullifiers, commitments: [] }): Promise<Hex> {
     const keys = commitments.map((c) => c.toString())
     for (const k of keys) this.pending.add(k)
+    let undo: (() => Promise<void>) | undefined
     try {
+      try {
+        const copy = { nullifiers: [...proof.nullifiers], commitments: [...proof.commitments], ...(proof.order ? { order: proof.order } : {}) }
+        await op?.beforeRelay?.(copy)
+        undo = await op?.keep?.(copy)
+        this.onRelay?.({ ...(op?.id ? { op: op.id } : {}), nullifiers, ...(op?.quotedOut !== undefined ? { quotedOut: op.quotedOut } : {}) })
+      } catch (e) {
+        if (op) op.calledOff = true
+        await undo?.()
+        throw e
+      }
+      const mine: EarlierSpend = { ...proof, mine: true }
+      op?.earlier?.push(mine)
       op?.mark('submitted')
-      const sub = await submit()
+      const sub = await submit().catch((e) => {
+        mine.busy = isNoteRefusal(e)
+        mine.refused = isRefusal(e)
+        throw e
+      })
       const hash = sub.hash
       op?.mark('relayer-sent', { hash, ...(sub.timings ? { timings: sub.timings } : {}) })
       this.emit({ stage: 'relaying', hash })
       const s: RelayerStatus & { timings?: SubmitAnswer['timings'] } = sub.inclusion ? await sub.inclusion(180_000) : await this.relayer.wait(hash, 180_000)
-      if (s.status !== 'success') throw new Error(`transaction ${hash} ${s.status}`)
+      if (s.status !== 'success') {
+        mine.refused = s.status === 'reverted'
+        throw new Error(`transaction ${hash} ${s.status}`)
+      }
       const blockNumber = s.blockNumber !== undefined && /^\d+$/.test(String(s.blockNumber)) ? BigInt(s.blockNumber) : undefined
       op?.mark('included', { ...(blockNumber !== undefined ? { blockNumber } : {}), ...(s.timings ? { timings: s.timings } : {}) })
       this.emit({ stage: 'included', hash, blockNumber: blockNumber ?? 0n })
       const r = await this.ownReceipt(hash)
-      if (r && r.status !== 'success') throw new Error(`transaction ${hash} reverted (own RPC)`)
+      if (r && r.status !== 'success') {
+        mine.refused = true
+        throw new Error(`transaction ${hash} reverted (own RPC)`)
+      }
+      if (op && r && spendsAll(r.logs, this.vault, nullifiers)) op.receipt = true
       this.indexer.markSpentLocally(this.vault, nullifiers, r ? Number(r.blockNumber) : 0, hash)
       if (r) this.applyLogs(r.logs as RelayerStatus['logs'], hash, Number(r.blockNumber))
+      // only the relayer says so: checked again later (checkClaimed), the click does not wait for it
+      if (!r || !spendsAll(r.logs, this.vault, nullifiers)) this.claimed.set(hash, { nullifiers, proof, at: Date.now() })
       op?.mark('confirmed', r ? { blockNumber: BigInt(r.blockNumber) } : {})
       return hash
     } finally {
       for (const k of keys) this.pending.delete(k)
+    }
+  }
+
+  /** default of SendOptions.answerMs */
+  private relayAnswerMs = 60_000
+  /** transactions the relayer called included, without a receipt of the own RPC that spends their notes */
+  private readonly claimed = new Map<Hex, { nullifiers: Hex[]; proof: SpendFingerprints; at: number }>()
+
+  /**
+   * Notes marked as spent on the relayer's word alone are free again when the own RPC does not know the transaction (or it
+   * spent other notes). `nullifiers`: only claims about these. An RPC that cannot be reached decides nothing.
+   */
+  private async checkClaimed(minAgeMs: number, nullifiers?: readonly string[]) {
+    const ask = new Set(nullifiers?.map((n) => n.toLowerCase()))
+    for (const [hash, c] of [...this.claimed]) {
+      if (Date.now() - c.at < minAgeMs || (nullifiers && !c.nullifiers.some((n) => ask.has(n.toLowerCase())))) continue
+      let r: { status: string; logs: unknown[] } | null = null
+      try {
+        r = await this.client.getTransactionReceipt({ hash })
+      } catch (e) {
+        if ((e as Error)?.name !== 'TransactionReceiptNotFoundError' && !/could not be found/i.test((e as Error)?.message ?? '')) continue
+      }
+      if (this.claimed.get(hash) !== c) continue
+      this.claimed.delete(hash)
+      if (r?.status !== 'success' || !spendsAll(r.logs, this.vault, c.nullifiers)) this.indexer.unmarkSpentLocally(this.vault, c.nullifiers, hash)
+      else void this.openActions.confirmed(c.nullifiers, c.proof).catch(() => {})
     }
   }
 

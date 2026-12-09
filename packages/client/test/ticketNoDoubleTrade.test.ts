@@ -1,6 +1,7 @@
 /**
  * A ticket order that reached the relayer and may have been sent must not be followed, in the same buyFast / sellFast
- * call, by a fallback trade (it could buy / sell twice). Refusals before sending and on-chain reverts still fall back.
+ * call, by a fallback trade (it could buy / sell twice). Refusals before sending still fall back (the fallback excludes
+ * the order: sotto-sdk/test/oneCall.test.ts).
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'

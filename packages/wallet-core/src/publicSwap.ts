@@ -1,0 +1,433 @@
+/**
+ * Public swaps: a swap from the wallet's PUBLIC account (its 0x address), for tokens that were never made private.
+ * Both wallets run this same code: the extension's service worker (popup Swap → From: Public) and the site wallet's
+ * worker (Swap terminal → From: Public).
+ *
+ * Route: the KyberSwap aggregator, the same one private swaps use (client kyber.ts), through the same quote proxy
+ * (services/bridge-keeper /v1/swap/kyber/*: KyberSwap sees our server's IP, not the user's). The output goes straight
+ * to the public account (sender = recipient = that account), and nothing passes through the vault or the
+ * VaultSwapAdapter, so the swap, its amounts AND the address are public.
+ * HYPE <-> WHYPE is not routed at all: it is WHYPE.deposit / WHYPE.withdraw, 1:1.
+ *
+ * Fees: the 0.3% Sotto swap fee of private swaps is taken on chain by the VaultSwapAdapter, which only the vault can
+ * call. A public swap has no Sotto fee (OWNER DECISION: a KyberSwap integrator fee would need the quote proxy to pass
+ * its fee fields, which it drops today). The pools' own fees are in the quoted price, as for private swaps.
+ *
+ * Checks before anything is signed: the router is the known MetaAggregationRouterV2, the calldata pays the account
+ * itself, swaps exactly the quoted tokens, takes no fee, and its on-chain minimum is at least the minimum the user
+ * saw; the native value is exactly the amount for HYPE in and 0 otherwise. ERC-20 input is approved for the exact
+ * amount (like the external deposit on the site), only when the allowance is short. Gas: the same rule as
+ * unwrapWhype (2x eth_gasPrice, no priority fee, estimate + 25%), with a clear NO_GAS refusal before signing.
+ */
+import { KYBER, kyberBase, kyberRouterAbi } from '@sotto/client'
+import { decodeFunctionData, encodeFunctionData, erc20Abi, formatUnits, getAddress, isAddress, isAddressEqual, type Address, type Hex } from 'viem'
+
+/** KyberSwap's marker for the chain's native coin (HYPE on Elysium) */
+export const NATIVE_TOKEN = '0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE' as Address
+
+/** the slippage the popup and the site use for swaps (3%), unless a caller passes its own */
+export const PUBLIC_SWAP_SLIPPAGE_BPS = 300
+/** the build asks KyberSwap for this much less slippage than is left, so its on-chain minimum stays above the shown one */
+const BUILD_HEADROOM_BPS = 5
+/** a quote older than this is quoted again at the click */
+export const PUBLIC_QUOTE_TTL_MS = 30_000
+/** gas guesses for the "needs HYPE for gas" check before a real estimate is possible (on Nitro also the L1 data) */
+export const PUBLIC_SWAP_GAS = { approve: 70_000n, wrap: 60_000n, swapExtra: 60_000n, swapDefault: 400_000n } as const
+const ROUTE_TIMEOUT_MS = 10_000
+
+const whypeAbi = [
+  { type: 'function', name: 'deposit', stateMutability: 'payable', inputs: [], outputs: [] },
+  { type: 'function', name: 'withdraw', stateMutability: 'nonpayable', inputs: [{ name: 'wad', type: 'uint256' }], outputs: [] },
+] as const
+
+export type PublicSwapReason =
+  | 'SAME_TOKEN'
+  | 'AMOUNT'
+  | 'BALANCE'
+  | 'NO_GAS'
+  | 'NO_LIQUIDITY'
+  | 'AMOUNT_TOO_SMALL'
+  | 'AMOUNT_TOO_LARGE'
+  | 'TOKEN_NOT_SUPPORTED'
+  | 'PRICE_MOVED'
+  | 'UNAVAILABLE'
+  | 'REVERTED'
+
+/** a refusal the UI shows as it is (`message`), with `data.reason` for the UI to react (e.g. NO_GAS) */
+export class PublicSwapError extends Error {
+  readonly code = -32602
+  constructor(message: string, readonly data: { reason: PublicSwapReason; needWei?: string }) {
+    super(message)
+    this.name = 'PublicSwapError'
+  }
+}
+
+/** what the swap reads from the chain (a viem PublicClient through `publicSwapChain`, or a mock in tests) */
+export interface PublicSwapChain {
+  nativeBalance(holder: Address): Promise<bigint>
+  tokenBalance(token: Address, holder: Address): Promise<bigint>
+  allowance(token: Address, owner: Address, spender: Address): Promise<bigint>
+  gasPrice(): Promise<bigint>
+  estimateGas(tx: { from: Address; to: Address; data: Hex; value: bigint; maxFeePerGas: bigint }): Promise<bigint>
+  /** waits for the receipt; true = success */
+  waitSuccess(hash: Hex): Promise<boolean>
+}
+
+/** signs and sends one transaction from the public account (the wallet's own key, in the wallet's worker) */
+export type PublicSwapSend = (tx: { to: Address; data: Hex; value: bigint; gas: bigint; maxFeePerGas: bigint; maxPriorityFeePerGas: bigint }) => Promise<Hex>
+
+export interface PublicSwapDeps {
+  chain: PublicSwapChain
+  /** the network's WHYPE (the deployment's) */
+  whype: Address
+  /** services/bridge-keeper base URL: quotes and builds through its /v1/swap/kyber proxy; unset = KyberSwap directly */
+  quoteProxyUrl?: string
+  fetch?: typeof fetch
+  now?: () => number
+}
+
+export interface PublicSwapParams {
+  account: Address
+  /** NATIVE_TOKEN (or 'native') for native HYPE */
+  tokenIn: Address | 'native'
+  tokenOut: Address | 'native'
+  amountIn: bigint
+  slippageBps?: number
+}
+
+export interface PublicSwapQuote {
+  /** kyber: an aggregator route; wrap / unwrap: WHYPE.deposit / WHYPE.withdraw (1:1, no route) */
+  kind: 'kyber' | 'wrap' | 'unwrap'
+  account: Address
+  tokenIn: Address
+  tokenOut: Address
+  amountIn: bigint
+  amountOut: bigint
+  /** the swap reverts instead of paying less than this */
+  minOut: bigint
+  slippageBps: number
+  /** e.g. "KyberSwap (uniswap-v3, metric-propamm)" */
+  route: string
+  /** the contract the transaction goes to (router, or WHYPE) */
+  target: Address
+  /** ERC-20 in through the router: its allowance is short, an approval (exact amount) goes first */
+  needsApproval: boolean
+  balance: bigint
+  nativeBalance: bigint
+  /** the gas this swap needs at most (approval included), in native wei, at the fee the transactions will carry */
+  gasCostWei: bigint
+  /** what keeps the swap from going out now (the numbers are still shown): too little balance, or no HYPE for gas */
+  problem: { reason: 'BALANCE' | 'NO_GAS'; message: string; needWei?: string } | null
+  quotedAt: number
+  /** KyberSwap's routeSummary, carried to the build (opaque) */
+  summary?: unknown
+}
+
+export interface PublicSwapResult {
+  hash: Hex
+  /** the approval sent first, if one was needed */
+  approveHash?: Hex
+  amountIn: bigint
+  /** the expected output (the build's amount) */
+  amountOut: bigint
+  /** the on-chain minimum of the transaction that went out */
+  minOut: bigint
+}
+
+/** a viem PublicClient as the chain a public swap reads (and waits on) */
+export function publicSwapChain(client: {
+  getBalance(a: { address: Address }): Promise<bigint>
+  readContract(a: any): Promise<unknown>
+  getGasPrice(): Promise<bigint>
+  estimateGas(a: any): Promise<bigint>
+  waitForTransactionReceipt(a: { hash: Hex; pollingInterval?: number }): Promise<{ status: string }>
+}): PublicSwapChain {
+  return {
+    nativeBalance: (holder) => client.getBalance({ address: holder }),
+    tokenBalance: async (token, holder) => BigInt((await client.readContract({ address: token, abi: erc20Abi, functionName: 'balanceOf', args: [holder] })) as bigint),
+    allowance: async (token, owner, spender) => BigInt((await client.readContract({ address: token, abi: erc20Abi, functionName: 'allowance', args: [owner, spender] })) as bigint),
+    gasPrice: () => client.getGasPrice(),
+    estimateGas: (tx) => client.estimateGas({ account: tx.from, to: tx.to, data: tx.data, value: tx.value, maxFeePerGas: tx.maxFeePerGas, maxPriorityFeePerGas: 0n }),
+    waitSuccess: async (hash) => (await client.waitForTransactionReceipt({ hash, pollingInterval: 500 })).status === 'success',
+  }
+}
+
+const isNative = (t: Address) => isAddressEqual(t, NATIVE_TOKEN)
+const tokenOf = (t: Address | 'native' | string): Address => {
+  if (t === 'native') return NATIVE_TOKEN
+  if (typeof t !== 'string' || !isAddress(t)) throw new PublicSwapError('Pick the tokens to swap.', { reason: 'AMOUNT' })
+  return getAddress(t)
+}
+const hype = (wei: bigint) => {
+  const s = formatUnits(wei, 18)
+  const [i, f = ''] = s.split('.')
+  const d = f.replace(/0+$/, '').slice(0, 6)
+  return d ? `${i}.${d}` : i
+}
+
+/** the "needs HYPE for gas" refusal (same wording as unwrapWhype) */
+export function noGasError(needWei: bigint, haveWei: bigint, o: { plusAmount?: bigint } = {}): PublicSwapError {
+  const msg = o.plusAmount
+    ? `Not enough HYPE on this public address for the swap and its gas: it needs about ${hype(o.plusAmount + needWei)} HYPE (${hype(needWei)} of it for gas), it has ${hype(haveWei)}. Swap a little less HYPE.`
+    : `This swap needs a little HYPE for gas on this public address (about ${hype(needWei)} HYPE, it has ${hype(haveWei)}). Send some HYPE to it first.`
+  return new PublicSwapError(msg, { reason: 'NO_GAS', needWei: needWei.toString() })
+}
+
+/** the fee the transactions carry: the same headroom over the base fee as the relayer (2x eth_gasPrice), no priority fee */
+async function feeOf(chain: PublicSwapChain) {
+  return (await chain.gasPrice()) * 2n
+}
+
+// ---------------------------------------------------------------- KyberSwap
+
+interface KyberAnswer {
+  code?: number
+  message?: string
+  data?: any
+}
+
+async function kyberGet(d: PublicSwapDeps, tokenIn: Address, tokenOut: Address, amountIn: bigint): Promise<KyberAnswer | null> {
+  const f = d.fetch ?? fetch
+  const q = new URLSearchParams({ tokenIn, tokenOut, amountIn: amountIn.toString(), excludeRFQSources: 'true' })
+  try {
+    const r = await f(`${kyberBase(d.quoteProxyUrl)}/routes?${q}`, { signal: AbortSignal.timeout(ROUTE_TIMEOUT_MS) })
+    return (await r.json()) as KyberAnswer
+  } catch {
+    return null
+  }
+}
+
+const routeOk = (j: KyberAnswer | null) => j?.code === 0 && !!j.data?.routeSummary && BigInt(j.data.routeSummary.amountOut ?? 0) > 0n
+
+/**
+ * Why there is no route, in words: KyberSwap answers "route not found" both for a pair without liquidity and for an
+ * amount too small to route, so a route for 10,000x the amount tells the two apart (one more request, only on failure).
+ */
+async function noRoute(d: PublicSwapDeps, j: KyberAnswer | null, tokenIn: Address, tokenOut: Address, amountIn: bigint): Promise<PublicSwapError> {
+  if (!j || typeof j.code !== 'number') {
+    return new PublicSwapError('The swap aggregator (KyberSwap) did not answer. Try again in a moment.', { reason: 'UNAVAILABLE' })
+  }
+  if (j.code === 4011) {
+    return new PublicSwapError('This token is not supported by the swap aggregator (KyberSwap does not list it on Elysium), so there is no route for it.', { reason: 'TOKEN_NOT_SUPPORTED' })
+  }
+  if (j.code === 4009) {
+    return new PublicSwapError('The amount is more than the aggregator can route in one swap. Try a smaller amount.', { reason: 'AMOUNT_TOO_LARGE' })
+  }
+  if (j.code === 4008 || j.code === 0) {
+    const probe = await kyberGet(d, tokenIn, tokenOut, amountIn * 10_000n)
+    if (routeOk(probe)) {
+      return new PublicSwapError('The amount is too small to route: the swap would give nothing back. Try a larger amount.', { reason: 'AMOUNT_TOO_SMALL' })
+    }
+    return new PublicSwapError('No route for this pair right now: there is no liquidity for it on the DEXs the aggregator (KyberSwap) uses.', { reason: 'NO_LIQUIDITY' })
+  }
+  return new PublicSwapError(`The swap aggregator refused the quote (${String(j.message ?? j.code).slice(0, 80)}).`, { reason: 'UNAVAILABLE' })
+}
+
+// ---------------------------------------------------------------- quote
+
+/**
+ * The quote a public swap shows (and that `executePublicSwap` keeps to): route, output, minimum, approval needed,
+ * balances and the gas it needs. Route problems throw a PublicSwapError (no liquidity / amount too small / token not
+ * supported / too large); a short balance or no HYPE for gas comes back as `problem` with the numbers.
+ */
+export async function quotePublicSwap(d: PublicSwapDeps, p: PublicSwapParams): Promise<PublicSwapQuote> {
+  const account = getAddress(p.account)
+  const tokenIn = tokenOf(p.tokenIn)
+  const tokenOut = tokenOf(p.tokenOut)
+  const whype = getAddress(d.whype)
+  const slippageBps = p.slippageBps ?? PUBLIC_SWAP_SLIPPAGE_BPS
+  if (!(slippageBps >= 0 && slippageBps <= 5_000)) throw new PublicSwapError('Bad slippage.', { reason: 'AMOUNT' })
+  if (isAddressEqual(tokenIn, tokenOut)) throw new PublicSwapError('Pick two different tokens.', { reason: 'SAME_TOKEN' })
+  if (p.amountIn <= 0n) throw new PublicSwapError('Enter an amount above 0.', { reason: 'AMOUNT' })
+  const now = (d.now ?? Date.now)()
+
+  const wrap = isNative(tokenIn) && isAddressEqual(tokenOut, whype)
+  const unwrap = isAddressEqual(tokenIn, whype) && isNative(tokenOut)
+  const [balance, nativeBalance, fee, routed] = await Promise.all([
+    isNative(tokenIn)
+      ? d.chain.nativeBalance(account)
+      : d.chain.tokenBalance(tokenIn, account).catch(() => {
+          throw new PublicSwapError('Could not read this token\'s balance: is it an ERC-20 token on Elysium? Try again if it is.', { reason: 'TOKEN_NOT_SUPPORTED' })
+        }),
+    d.chain.nativeBalance(account),
+    feeOf(d.chain),
+    wrap || unwrap ? Promise.resolve(null) : kyberGet(d, tokenIn, tokenOut, p.amountIn),
+  ])
+
+  let kind: PublicSwapQuote['kind']
+  let amountOut: bigint
+  let minOut: bigint
+  let route: string
+  let target: Address
+  let summary: unknown
+  let swapGas: bigint
+  if (wrap || unwrap) {
+    kind = wrap ? 'wrap' : 'unwrap'
+    amountOut = minOut = p.amountIn
+    route = wrap ? 'Wrap HYPE → WHYPE (1:1)' : 'Unwrap WHYPE → HYPE (1:1)'
+    target = whype
+    swapGas = PUBLIC_SWAP_GAS.wrap
+  } else {
+    if (!routeOk(routed)) throw await noRoute(d, routed, tokenIn, tokenOut, p.amountIn)
+    const data = routed!.data
+    // only the known MetaAggregationRouterV2 (its calldata is decoded and checked before signing)
+    if (!isAddress(String(data.routerAddress)) || !isAddressEqual(getAddress(data.routerAddress), KYBER.router as Address)) {
+      throw new PublicSwapError('The aggregator named an unknown router: refused.', { reason: 'UNAVAILABLE' })
+    }
+    kind = 'kyber'
+    summary = data.routeSummary
+    amountOut = BigInt(data.routeSummary.amountOut)
+    minOut = (amountOut * BigInt(10_000 - slippageBps)) / 10_000n
+    const sources = new Set<string>()
+    for (const path of data.routeSummary.route ?? []) for (const hop of path ?? []) if (hop?.exchange) sources.add(String(hop.exchange))
+    route = `KyberSwap (${[...sources].join(', ') || 'aggregated'})`
+    target = getAddress(KYBER.router)
+    const g = BigInt(Math.max(0, Math.floor(Number(data.routeSummary.gas ?? 0)))) || PUBLIC_SWAP_GAS.swapDefault
+    swapGas = g + g / 4n + PUBLIC_SWAP_GAS.swapExtra
+  }
+
+  const needsApproval = kind === 'kyber' && !isNative(tokenIn) ? (await d.chain.allowance(tokenIn, account, target)) < p.amountIn : false
+  const gasCostWei = ((needsApproval ? PUBLIC_SWAP_GAS.approve : 0n) + swapGas) * fee
+  let problem: PublicSwapQuote['problem'] = null
+  if (balance < p.amountIn) {
+    problem = { reason: 'BALANCE', message: 'More than this public address holds.' }
+  } else {
+    const need = gasCostWei + (isNative(tokenIn) ? p.amountIn : 0n)
+    if (nativeBalance < need) {
+      const e = noGasError(gasCostWei, nativeBalance, isNative(tokenIn) ? { plusAmount: p.amountIn } : {})
+      problem = { reason: 'NO_GAS', message: e.message, needWei: gasCostWei.toString() }
+    }
+  }
+  return {
+    kind, account, tokenIn, tokenOut, amountIn: p.amountIn, amountOut, minOut, slippageBps, route, target, needsApproval, balance, nativeBalance,
+    gasCostWei, problem, quotedAt: now, ...(summary !== undefined ? { summary } : {}),
+  }
+}
+
+// ---------------------------------------------------------------- build
+
+export interface PublicSwapTx {
+  to: Address
+  data: Hex
+  value: bigint
+  /** the on-chain minimum this transaction enforces */
+  minOut: bigint
+  amountOut: bigint
+}
+
+/**
+ * The swap transaction for `q`, keeping to `minOut` (the minimum the user saw; default q.minOut). KyberSwap builds the
+ * calldata; it is checked here before it is returned (router, recipient, tokens, no fee, minimum, native value).
+ */
+export async function buildPublicSwap(d: PublicSwapDeps, q: PublicSwapQuote, o: { minOut?: bigint; deadlineSec?: number } = {}): Promise<PublicSwapTx> {
+  const minOut = o.minOut ?? q.minOut
+  if (q.kind === 'wrap') return { to: q.target, data: encodeFunctionData({ abi: whypeAbi, functionName: 'deposit' }), value: q.amountIn, minOut: q.amountIn, amountOut: q.amountIn }
+  if (q.kind === 'unwrap') return { to: q.target, data: encodeFunctionData({ abi: whypeAbi, functionName: 'withdraw', args: [q.amountIn] }), value: 0n, minOut: q.amountIn, amountOut: q.amountIn }
+  if (q.amountOut < minOut) throw priceMoved()
+  // the slippage left between the quote's output and the minimum shown, less a little headroom for the build's own
+  // amount: KyberSwap's on-chain minimum then lands at or above the shown minimum
+  const room = Number(((q.amountOut - minOut) * 10_000n) / q.amountOut) - BUILD_HEADROOM_BPS
+  if (room < 1) throw priceMoved()
+  const tolerance = Math.min(room, q.slippageBps)
+  const f = d.fetch ?? fetch
+  const deadline = Math.floor((d.now ?? Date.now)() / 1000) + (o.deadlineSec ?? 600)
+  let j: KyberAnswer
+  try {
+    const r = await f(`${kyberBase(d.quoteProxyUrl)}/route/build`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ routeSummary: q.summary, sender: q.account, recipient: q.account, slippageTolerance: tolerance, deadline }),
+      signal: AbortSignal.timeout(ROUTE_TIMEOUT_MS),
+    })
+    j = (await r.json()) as KyberAnswer
+  } catch {
+    throw new PublicSwapError('The swap aggregator (KyberSwap) did not answer. Try again in a moment.', { reason: 'UNAVAILABLE' })
+  }
+  if (j.code !== 0 || !j.data?.data) {
+    // a stale route (pools moved) is refused by the build: a new quote fixes it
+    throw new PublicSwapError(`The aggregator could not build this swap (${String(j.message ?? j.code).slice(0, 80)}). Get a new quote and try again.`, { reason: 'PRICE_MOVED' })
+  }
+  const b = j.data
+  if (!isAddress(String(b.routerAddress)) || !isAddressEqual(getAddress(b.routerAddress), q.target)) {
+    throw new PublicSwapError('The aggregator built the swap for an unknown router: refused.', { reason: 'UNAVAILABLE' })
+  }
+  const value = BigInt(b.transactionValue ?? '0')
+  const wantValue = isNative(q.tokenIn) ? q.amountIn : 0n
+  if (value !== wantValue) throw new PublicSwapError('The aggregator built the swap with a different HYPE value: refused.', { reason: 'UNAVAILABLE' })
+  const data = b.data as Hex
+  let desc: { srcToken: Address; dstToken: Address; dstReceiver: Address; amount: bigint; minReturnAmount: bigint; feeReceivers: readonly Address[]; feeAmounts: readonly bigint[] }
+  try {
+    const dec = decodeFunctionData({ abi: kyberRouterAbi, data })
+    desc = (dec.functionName === 'swap' ? dec.args[0].desc : dec.args[1]) as typeof desc
+  } catch {
+    throw new PublicSwapError('The aggregator returned calldata that could not be checked: refused.', { reason: 'UNAVAILABLE' })
+  }
+  if (!isAddressEqual(desc.dstReceiver, q.account)) throw new PublicSwapError(`The built swap pays ${desc.dstReceiver}, not this address: refused.`, { reason: 'UNAVAILABLE' })
+  if (!isAddressEqual(desc.srcToken, q.tokenIn) || !isAddressEqual(desc.dstToken, q.tokenOut)) {
+    throw new PublicSwapError('The built swap trades other tokens than the quote: refused.', { reason: 'UNAVAILABLE' })
+  }
+  if (desc.feeReceivers.length || desc.feeAmounts.length) throw new PublicSwapError('The built swap takes a fee nobody agreed to: refused.', { reason: 'UNAVAILABLE' })
+  if (desc.amount !== q.amountIn) throw new PublicSwapError('The built swap spends another amount than the quote: refused.', { reason: 'UNAVAILABLE' })
+  if (desc.minReturnAmount < minOut) throw priceMoved()
+  return { to: q.target, data, value, minOut: desc.minReturnAmount, amountOut: BigInt(b.amountOut ?? q.amountOut) }
+}
+
+const priceMoved = () => new PublicSwapError('The price moved since the quote: check the new numbers and swap again.', { reason: 'PRICE_MOVED' })
+
+// ---------------------------------------------------------------- execute
+
+/**
+ * Run a public swap from the account: a fresh quote of the same swap (the shown one may be old), refused when it no
+ * longer reaches the minimum the user saw (`minOut`); the exact-amount approval when the allowance is short (mined
+ * first); then the checked swap transaction. Nothing is signed while the balance or the gas is short.
+ */
+export async function executePublicSwap(
+  d: PublicSwapDeps & { send: PublicSwapSend },
+  p: PublicSwapParams & { minOut?: bigint },
+): Promise<PublicSwapResult> {
+  const q = await quotePublicSwap(d, p)
+  if (q.problem) throw new PublicSwapError(q.problem.message, { reason: q.problem.reason, ...(q.problem.needWei ? { needWei: q.problem.needWei } : {}) })
+  const minOut = p.minOut ?? q.minOut
+  if (q.amountOut < minOut) throw priceMoved()
+  const fee = await feeOf(d.chain)
+
+  const sendChecked = async (to: Address, data: Hex, value: bigint, guess: bigint) => {
+    let est: bigint
+    try {
+      est = await d.chain.estimateGas({ from: q.account, to, data, value, maxFeePerGas: fee })
+    } catch (e) {
+      const m = String((e as { details?: string })?.details ?? (e as Error)?.message ?? e)
+      if (/insufficient funds/i.test(m)) throw noGasError(guess * fee, await d.chain.nativeBalance(q.account), value ? { plusAmount: value } : {})
+      throw new PublicSwapError('The swap would fail right now (the price moved or the route changed). Get a new quote and try again.', { reason: 'PRICE_MOVED' })
+    }
+    const gas = est + est / 4n
+    const native = await d.chain.nativeBalance(q.account)
+    if (native < gas * fee + value) throw noGasError(gas * fee, native, value ? { plusAmount: value } : {})
+    const hash = await d.send({ to, data, value, gas, maxFeePerGas: fee, maxPriorityFeePerGas: 0n })
+    return hash
+  }
+
+  let approveHash: Hex | undefined
+  if (q.needsApproval) {
+    // the exact amount, never unlimited
+    const data = encodeFunctionData({ abi: erc20Abi, functionName: 'approve', args: [q.target, q.amountIn] })
+    approveHash = await sendChecked(q.tokenIn, data, 0n, PUBLIC_SWAP_GAS.approve)
+    if (!(await d.chain.waitSuccess(approveHash))) throw new PublicSwapError('The approval reverted: nothing was swapped.', { reason: 'REVERTED' })
+  }
+  const tx = await buildPublicSwap(d, q, { minOut })
+  const hash = await sendChecked(tx.to, tx.data, tx.value, PUBLIC_SWAP_GAS.swapDefault)
+  if (!(await d.chain.waitSuccess(hash))) {
+    throw new PublicSwapError(`The swap reverted (price moved below the minimum?): nothing was swapped${approveHash ? ', the approval stays' : ''}.`, { reason: 'REVERTED' })
+  }
+  return { hash, ...(approveHash ? { approveHash } : {}), amountIn: q.amountIn, amountOut: tx.amountOut, minOut: tx.minOut }
+}
+
+/** the wire form of a quote (bigints as decimal strings; the route summary stays in the wallet) */
+export function publicQuoteToWire(q: PublicSwapQuote) {
+  return {
+    kind: q.kind, account: q.account, tokenIn: q.tokenIn, tokenOut: q.tokenOut, amountIn: q.amountIn.toString(), amountOut: q.amountOut.toString(),
+    minOut: q.minOut.toString(), slippageBps: q.slippageBps, route: q.route, needsApproval: q.needsApproval, balance: q.balance.toString(),
+    nativeBalance: q.nativeBalance.toString(), gasCostWei: q.gasCostWei.toString(), problem: q.problem, quotedAt: q.quotedAt,
+  }
+}
+export type PublicSwapQuoteWire = ReturnType<typeof publicQuoteToWire>

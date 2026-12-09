@@ -125,9 +125,9 @@ test('wallet: a swap whose notes the relayer refuses (NOTES_COOLDOWN) surfaces r
     env: { fees, submitError: { status: 409, body: { error: 'temporarily refused after a failed attempt', code: 'NOTES_COOLDOWN', retryAfter } } },
   })
   const e = await m.w.swap(WHYPE, MEME, parseEther('0.5'), { routes: [launchRoute()] }).then(() => null, (x) => x)
-  assert.ok(isRelayerCooldown(e), String(e))
-  assert.equal(e.retryAfter, retryAfter)
-  assert.match(e.message, /retry after/)
+  assert.ok(isRelayerCooldown(e.cause), String(e))
+  assert.deepEqual([e.code, e.refused, e.retryAfter], ['OUTCOME_UNKNOWN', true, retryAfter])
+  assert.match(e.message, /takes its notes again after/)
   assert.equal(m.env.submitted.length, 1, 'submitted once, not retried')
   assert.equal(m.env.proofs, 1)
 })

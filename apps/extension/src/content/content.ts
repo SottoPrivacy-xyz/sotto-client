@@ -9,7 +9,11 @@ import { PAGE_CHANNEL, PORT_PROVIDER, KEEPALIVE_MS } from '../shared/constants'
 
 let port: chrome.runtime.Port | null = null
 let used = false
-const pending = new Set<number>()
+/** requests in flight: id -> method */
+const pending = new Map<number, string>()
+/** requests that can move money: when the worker goes away while one runs, nobody here knows whether it was sent */
+const MAY_HAVE_SENT = new Set(['sotto_requestPayment', 'sotto_swap', 'sotto_submitPrepared', 'sotto_ticket', 'sotto_hyperEvmSend', 'sotto_perpsFund', 'sotto_perpsOrder', 'sotto_perpsClose'])
+const UNKNOWN = { code: 5004, message: 'The transaction may have been sent. Do not send it again: check the Sotto wallet first.', data: { reason: 'OUTCOME_UNKNOWN', sent: 'unknown' } }
 let ping: ReturnType<typeof setInterval> | undefined
 
 const toPage = (msg: Record<string, unknown>) => window.postMessage({ channel: PAGE_CHANNEL, ...msg }, location.origin === 'null' ? '*' : location.origin)
@@ -28,7 +32,7 @@ function connect() {
     port = null
     stopPing()
     // the worker restarted (or the extension was updated): fail what was in flight, reconnect for events
-    for (const id of pending) toPage({ dir: 'res', id, error: { code: 4900, message: 'Wallet disconnected, please retry' } })
+    for (const [id, method] of pending) toPage({ dir: 'res', id, error: MAY_HAVE_SENT.has(method) ? UNKNOWN : { code: 4900, message: 'Wallet disconnected, please retry' } })
     pending.clear()
     if (used && chrome.runtime?.id) setTimeout(() => { try { connect() } catch {} }, 250)
   })
@@ -48,10 +52,10 @@ window.addEventListener('message', (e: MessageEvent) => {
   used = true
   try {
     connect().postMessage({ id: d.id, method: d.method, params: d.params })
-    pending.add(d.id)
+    pending.set(d.id, d.method)
     // while a request waits for the user, keep the worker alive
     ping ??= setInterval(() => port?.postMessage({ type: 'ping' }), KEEPALIVE_MS)
   } catch {
-    toPage({ dir: 'res', id: d.id, error: { code: 4900, message: 'Wallet unavailable (extension reloaded?): refresh the page' } })
+    toPage({ dir: 'res', id: d.id, error: { code: 4900, message: 'Wallet unavailable (extension reloaded?): refresh the page', data: { reason: 'UNREACHABLE', sent: false } } })
   }
 })

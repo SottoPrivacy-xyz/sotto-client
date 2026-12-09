@@ -157,6 +157,30 @@ test('R4: two contexts on ONE store under the fresh lock never get the same inde
   assert.equal(new Set(got.map((g: any) => g.index)).size, 30)
 })
 
+test('the list of one-time addresses waits for a write of another tab, and is read without the lock when that takes too long', async () => {
+  const shared = new Map<string, string>()
+  const store = { get: async (k: string) => shared.get(k) ?? null, set: async (k: string, v: string) => void shared.set(k, v), delete: async (k: string) => void shared.delete(k) }
+  let free = () => {}
+  let held: Promise<void> | undefined
+  let waited = false
+  const lock = async <T,>(fn: () => Promise<T>): Promise<T> => {
+    if (waited) throw Object.assign(new Error('busy'), { waited: true })
+    await held
+    return fn()
+  }
+  const { w } = mockVault({ owner: 'alice', options: { store, freshLock: lock } }) as any
+  const { index } = await w.freshAddress()
+  // another tab holds the lock and has not written yet
+  held = new Promise((r) => (free = r))
+  const list = w.freshAccounts()
+  await new Promise((r) => setTimeout(r, 20))
+  await w.store.set('withdrawIndexes', JSON.stringify([index, index + 1]))
+  free()
+  assert.deepEqual((await list).map((x: any) => x.index), [index, index + 1])
+  waited = true
+  assert.equal((await w.freshAccounts()).length, 2)
+})
+
 test('sessions: an address already funded on chain (SessionFunded) is never planned again; indexes stay sequential', () => {
   const used = new Set([0, 1, 3].map((i) => deriveSessionAccount(alice, i).address.toLowerCase()))
   assert.equal(nextUnusedSessionIndex(alice, 0, used), 2)

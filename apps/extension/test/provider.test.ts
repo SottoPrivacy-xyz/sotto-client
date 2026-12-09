@@ -197,6 +197,13 @@ test('addEthereumChain validation', () => {
   assert.equal(parseAddChain(ok).rpcUrl, 'https://rpc.x')
   assert.throws(() => parseAddChain({ ...ok, rpcUrls: ['http://insecure'] }), /https/)
   assert.throws(() => parseAddChain({ ...ok, chainId: 42 }), /hex/)
+  // names are printed in windows: one line of visible characters
+  for (const bad of ['Ely\u202esium', 'A\nAmount 1', 'x\u200by', '\u2066x']) {
+    assert.throws(() => parseAddChain({ ...ok, chainName: bad }), /chainName must be one line/)
+    assert.throws(() => parseAddChain({ ...ok, nativeCurrency: { ...ok.nativeCurrency, name: bad } }), /nativeCurrency.name must be one line/)
+  }
+  assert.equal(parseAddChain({ ...ok, chainName: 'é'.repeat(60) }).name, 'é'.repeat(40))
+  assert.equal(parseAddChain({ ...ok, chainName: '  ' }).name, `Chain ${parseAddChain(ok).chainId}`)
   assert.throws(() => parseAddChain({ ...ok, nativeCurrency: { symbol: 'X', decimals: 6 } }), /decimals/)
 })
 

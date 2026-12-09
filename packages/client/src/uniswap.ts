@@ -1,7 +1,8 @@
 import { encodeAbiParameters, encodeFunctionData, encodePacked, parseAbi, getAddress, type Address, type Hex, type PublicClient } from 'viem'
 import { MONTRA, hypePoolKey, swapExactInCall, launchRouterAbi } from './montra'
 import { montraViaQuoteRoutes } from './montraRoutes'
-import { discovered, withOut, DISCOVERY_TTL_MS } from './quoteCache'
+import { discovered, withOut, DISCOVERY_TTL_MS, QUOTE_MS } from './quoteCache'
+import { bounded } from './clients'
 
 /** Uniswap on Elysium mainnet (developers.uniswap.org deployments + Uniswap/sdks#782) */
 export const UNISWAP = {
@@ -119,11 +120,12 @@ async function montraHypeLaunch(client: PublicClient, token: Address, o: { quote
   if (o.api === false) return true
   try {
     const f = o.fetchImpl ?? fetch
-    const r = await f(o.quoteProxyUrl
-      ? `${o.quoteProxyUrl.replace(/\/+$/, '')}/v1/swap/montra/tokens/${token.toLowerCase()}`
-      : `${MONTRA.api}/api/tokens/${token.toLowerCase()}`)
-    if (r.ok === false) return null
-    const t = (await r.json()) as any
+    const url = o.quoteProxyUrl ? `${o.quoteProxyUrl.replace(/\/+$/, '')}/v1/swap/montra/tokens/${token.toLowerCase()}` : `${MONTRA.api}/api/tokens/${token.toLowerCase()}`
+    const t = await bounded(async (signal) => {
+      const r = await f(url, { signal })
+      return r.ok === false ? null : ((await r.json()) as any)
+    }, QUOTE_MS, 'montra: no answer in time (timeout)')
+    if (!t) return null
     return String(t?.quote?.address ?? '').toLowerCase() === '0x0000000000000000000000000000000000000000'
   } catch {
     return null

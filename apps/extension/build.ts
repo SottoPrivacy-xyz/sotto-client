@@ -168,6 +168,8 @@ await Promise.all([
   build({ ...common, entryPoints: [join(bbWorkers, 'barretenberg_wasm_main/factory/browser/main.worker.js')], outfile: join(dist, 'main.worker.js'), format: 'esm', plugins: [noDynamicCode, bbWasm] }),
   build({ ...common, entryPoints: [join(bbWorkers, 'barretenberg_wasm_thread/factory/browser/thread.worker.js')], outfile: join(dist, 'thread.worker.js'), format: 'esm', plugins: [noDynamicCode, bbWasm] }),
   build({ ...common, entryPoints: [join(here, 'src/popup/popup.ts')], outfile: join(dist, 'popup.js'), format: 'esm', plugins: [rewardsOff] }),
+  // colour theme, a classic script in popup.html's <head>: runs before the first paint (src/popup/themeBoot.ts)
+  build({ ...common, entryPoints: [join(here, 'src/popup/themeBoot.ts')], outfile: join(dist, 'theme.js'), format: 'iife' }),
   // dev builds: mock.html = the wallet screens on mock data (design review / screenshots, no keys, no network)
   ...(dev ? [build({ ...common, entryPoints: [join(here, 'src/popup/mock.ts')], outfile: join(dist, 'mock.js'), format: 'iife' })] : []),
   // content scripts are classic scripts: IIFE, no imports at runtime
@@ -279,7 +281,8 @@ cpSync(join(here, 'static/icons/PHOSPHOR-LICENSE.txt'), join(dist, 'icons/PHOSPH
 // the provider is offered to https:// sites; dev builds also to http:// on this computer (local development). The
 // store package has no localhost match at all. The worker applies the same https rule (permissions.ts), so plain-http
 // sites never even get the content script
-const sites = store ? ['https://*/*'] : ['https://*/*', 'http://localhost/*', 'http://127.0.0.1/*']
+// *.localhost (dev builds only): a third-party site on this computer, while plain localhost stands for the official one
+const sites = store ? ['https://*/*'] : ['https://*/*', 'http://localhost/*', 'http://127.0.0.1/*', ...(dev ? ['http://*.localhost/*'] : [])]
 
 /** "Load unpacked" installs get their id from this public key, so the id stays the same across installs and updates */
 const devmodeKey = () => {

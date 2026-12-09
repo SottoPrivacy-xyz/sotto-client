@@ -20,6 +20,7 @@ import { STORE, STATE_KEY_INFO, DEFAULT_AUTOLOCK_MINUTES } from './constants'
 import type { PermissionsData } from './permissions'
 import type { ConnectGrants } from './connect'
 import type { NetworkConfig } from './networkTypes'
+import type { Contact } from './contacts'
 
 export interface AccountMeta {
   index: number
@@ -46,6 +47,8 @@ export interface PrivateState {
   activity?: unknown[]
   /** extension: Hyperliquid spot buys waiting for their funding to arrive */
   pendingSpot?: unknown[]
+  /** extension: this wallet's address book (contacts.ts / contactBook.ts); only on this device, locked with the wallet */
+  contacts?: Contact[]
 }
 
 export interface Settings {

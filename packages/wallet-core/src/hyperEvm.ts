@@ -12,11 +12,14 @@
  *
  * The caller rounds the amount first (vault exitPreview) so the public payout does not repeat an exact private amount.
  * Nothing here needs a contract or keeper change: the keeper runs it as an ordinary Out job.
+ *
+ * Several tabs share the list of sends: every change reads it again and writes it in one turn under a lock (`change`), and no
+ * network request runs in there.
  */
 import { getAddress, parseUnits, formatUnits, type Address, type Hex } from 'viem'
 import {
   planHyperEvmSend, hyperEvmSendQuoteRequest, checkHyperEvmSendQuote, signHyperEvmSend, hyperEvmSendKeeperJob,
-  hyperEvmSendCosts, fetchPerpsQuote, loadJson, saveJson, type SottoKeys, type KVStore, type HyperEvmSendPlan,
+  hyperEvmSendCosts, fetchPerpsQuote, loadJson, saveJson, withStoreLock, storeLockName, EncryptedStore, type SottoKeys, type KVStore, type HyperEvmSendPlan,
   type CheckedFundingQuote, type HyperEvmAsset,
 } from '@sotto/client'
 
@@ -32,7 +35,7 @@ export interface HyperEvmDeps {
   hlApi?: string
   deployment?: Record<string, unknown>
   vault?: {
-    spendToAdapter(token: Address, amount: bigint, adapter: Address, adapterData: Hex, o?: { allowVisibleFee?: boolean }): Promise<Hex>
+    spendToAdapter(token: Address, amount: bigint, adapter: Address, adapterData: Hex, o?: { allowVisibleFee?: boolean; repeatOf?: string; since?: number }): Promise<Hex>
     /** how the relayer fee would be paid now (a private WHYPE gas note keeps the token hidden) */
     feePreview?(token: Address, kind: 'swap'): Promise<{ via: 'gas-note' | 'token'; fee: bigint; feeToken: Address }>
   }
@@ -50,14 +53,19 @@ export interface HyperEvmJob {
   asset?: HyperEvmAsset
   forwarder: Address
   transferIndex: number
+  /** 'submitting' with an `error`: the private payment was handed over without a clear answer and may still go through */
   stage: 'submitting' | 'sent' | 'forwarded' | 'refunded' | 'failed'
   vaultTx?: Hex
+  /** unix seconds: the keeper forwards nothing after it */
+  deadline?: number
   error?: string
   createdAt: number
   updatedAt: number
 }
 
 const QUOTE_TTL_MS = 60_000
+/** a payment without a clear answer is given up this long after its deadline */
+const GIVE_UP_MS = 3_600_000
 const usd6 = (v: bigint) => formatUnits(v, 6)
 const rid = () => Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, '0')).join('')
 const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e)).slice(0, 300)
@@ -65,12 +73,14 @@ const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e)).slic
 export class HyperEvmBridge {
   private readonly f: typeof fetch
   private readonly now: () => number
+  private readonly lock: string
   private quotes = new Map<string, { plan: HyperEvmSendPlan; q: CheckedFundingQuote; at: number; feeVisible?: boolean }>()
 
   constructor(private readonly d: HyperEvmDeps) {
     const base = d.fetch ?? fetch
     this.f = ((...a: Parameters<typeof fetch>) => base(...a)) as typeof fetch
     this.now = d.now ?? Date.now
+    this.lock = storeLockName(`hyperevm-${d.chainId}`, new EncryptedStore(d.store, d.keys).scope, d.store)
   }
 
   private get storeKey() {
@@ -149,8 +159,12 @@ export class HyperEvmBridge {
   }
 
   /** confirm: keeper job first (it waits for the money), then the private vault transaction */
-  /** `allowVisibleFee`: the user agreed to pay the relayer fee in USDC (no private HYPE); otherwise that is refused */
-  async send(quoteId: string, o: { allowVisibleFee?: boolean } = {}): Promise<HyperEvmJob> {
+  /**
+   * `allowVisibleFee`: the user agreed to pay the relayer fee in USDC (no private HYPE); otherwise that is refused.
+   * `since`: when the user asked for it (unix ms, default: now), see the client library's SendOptions
+   */
+  async send(quoteId: string, o: { allowVisibleFee?: boolean; since?: number } = {}): Promise<HyperEvmJob> {
+    const since = o.since ?? Date.now()
     const x = this.quotes.get(quoteId)
     if (!x || this.now() - x.at > QUOTE_TTL_MS) throw new Error('This quote expired. Get a new quote.')
     if (x.feeVisible && !o.allowVisibleFee) {
@@ -160,49 +174,96 @@ export class HyperEvmBridge {
     const { plan, q } = x
     const job: HyperEvmJob = {
       id: rid(), recipient: plan.recipient, amount: plan.amount.toString(), asset: plan.asset, forwarder: plan.outAddress, transferIndex: plan.transferIndex,
-      stage: 'submitting', createdAt: this.now(), updatedAt: this.now(),
+      deadline: Number(plan.out.deadline), stage: 'submitting', createdAt: this.now(), updatedAt: this.now(),
     }
-    await this.save(job)
+    await this.update(job) // on record, with its transfer index, before anything leaves
     try {
       const sig = await signHyperEvmSend(plan, q)
       await this.keeper('/v1/jobs', hyperEvmSendKeeperJob(plan, q, sig))
     } catch (e) {
-      await this.save({ ...job, stage: 'failed', error: `Nothing left your private balance: ${errMsg(e)}`, updatedAt: this.now() })
+      await this.update(job, { stage: 'failed', error: `Nothing left your private balance: ${errMsg(e)}` }).catch(() => {})
       throw new Error(`Nothing left your private balance: ${errMsg(e)}`)
     }
     let hash: Hex
     try {
-      hash = await this.d.vault!.spendToAdapter(plan.out.token, plan.vaultAmount, plan.elysiumBridge, plan.adapterData, { allowVisibleFee: !!o.allowVisibleFee })
+      hash = await this.d.vault!.spendToAdapter(plan.out.token, plan.vaultAmount, plan.elysiumBridge, plan.adapterData, { allowVisibleFee: !!o.allowVisibleFee, repeatOf: `${plan.recipient}:${plan.asset}`, since })
     } catch (e) {
+      const { code, repeat } = e as { code?: unknown; repeat?: unknown }
+      // it was handed over and may still land: the keeper has its job and forwards it then, so it stays watched (jobs)
+      if (code === 'OUTCOME_UNKNOWN' && !repeat) {
+        await this.update(job, { error: errMsg(e) }).catch(() => {})
+        throw e
+      }
       // the keeper's job expires with the forwarder's deadline; nothing was paid into it
-      await this.save({ ...job, stage: 'failed', error: errMsg(e), updatedAt: this.now() })
-      throw new Error(`The private payment failed: ${errMsg(e)}`)
+      await this.update(job, { stage: 'failed', error: errMsg(e) }).catch(() => {})
+      if (code === 'OUTCOME_UNKNOWN' || code === 'EARLIER_LANDED' || code === 'MADE_ELSEWHERE') throw e
+      throw Object.assign(new Error(`The private payment failed: ${errMsg(e)}`), code === undefined ? {} : { code })
     }
-    const done: HyperEvmJob = { ...job, stage: 'sent', vaultTx: hash, updatedAt: this.now() }
-    await this.save(done)
-    return done
+    // paid: a store that fails now must not make it look like a failure (the record stays 'submitting' and jobs() finds out)
+    await this.change((list) => {
+      for (const j of list) {
+        // it excluded an earlier try for the same recipient and amount
+        if (j.stage === 'submitting' && j.error && j.recipient === job.recipient && j.asset === job.asset && j.amount === job.amount) {
+          Object.assign(j, { stage: 'failed', error: 'It did not go through; the next try did.', updatedAt: this.now() })
+        }
+      }
+      let x = list.find((j) => j.id === job.id)
+      if (!x) list.push((x = { ...job }))
+      // another tab may have seen more of it already
+      Object.assign(x, { vaultTx: hash, updatedAt: this.now() }, x.stage === 'submitting' || x.stage === 'failed' ? { stage: 'sent' } : {})
+      delete x.error
+    }).catch(() => {})
+    return { ...job, stage: 'sent', vaultTx: hash, updatedAt: this.now() }
   }
 
   /** this wallet's sends, newest first, with the keeper's view of the ones still moving */
   async jobs(): Promise<HyperEvmJob[]> {
-    const list = await loadJson<HyperEvmJob[]>(this.d.store, this.storeKey, [])
-    for (const j of list.filter((x) => x.stage === 'sent')) {
+    const seen = new Map<string, { was: HyperEvmJob['stage']; is: HyperEvmJob['stage']; error?: string }>()
+    for (const j of (await this.list()).filter((x) => x.stage === 'sent' || (x.stage === 'submitting' && x.deadline))) {
       try {
         const v = await this.keeperGet(`/v1/jobs/${j.forwarder}`)
-        if (v?.refunded) Object.assign(j, { stage: 'refunded', updatedAt: this.now() })
-        else if (v?.forwarded) Object.assign(j, { stage: 'forwarded', updatedAt: this.now() })
+        const is = v?.refunded ? 'refunded' : v?.forwarded ? 'forwarded' : j.stage === 'sent' || v?.funded ? 'sent' : this.now() > j.deadline! * 1000 + GIVE_UP_MS ? 'failed' : 'submitting'
+        if (is !== j.stage) seen.set(j.id, { was: j.stage, is, ...(is === 'failed' ? { error: 'The private payment did not go through in time.' } : {}) })
       } catch {}
     }
-    await saveJson(this.d.store, this.storeKey, list)
+    const list = seen.size
+      ? await this.change((now) => {
+          for (const j of now) {
+            const x = seen.get(j.id)
+            if (!x || j.stage !== x.was) continue // it changed meanwhile: what was seen is out of date
+            Object.assign(j, { stage: x.is, updatedAt: this.now(), error: x.error })
+          }
+          return now
+        })
+      : await this.list()
     return list.sort((a, b) => b.createdAt - a.createdAt)
   }
 
-  private async save(job: HyperEvmJob) {
-    const list = await loadJson<HyperEvmJob[]>(this.d.store, this.storeKey, [])
-    const i = list.findIndex((x) => x.id === job.id)
-    if (i >= 0) list[i] = job
-    else list.push(job)
-    await saveJson(this.d.store, this.storeKey, list.slice(-100))
+  private list() {
+    return loadJson<HyperEvmJob[]>(this.d.store, this.storeKey, [])
+  }
+
+  /** one change of the list under its lock; `fn` cannot wait for anything */
+  private change<T>(fn: (list: HyperEvmJob[]) => T): Promise<T> {
+    return withStoreLock(this.lock, async (late) => {
+      const list = await this.list()
+      const r = fn(list)
+      // the newest 100, and everything that is still moving
+      const keep = new Set(list.slice(-100))
+      if (!late()) {
+        await saveJson(this.d.store, this.storeKey, list.filter((j) => keep.has(j) || j.stage === 'submitting' || j.stage === 'sent'))
+        await this.d.store.flush?.()
+      }
+      return r
+    })
+  }
+
+  private update(job: HyperEvmJob, patch: Partial<HyperEvmJob> = {}) {
+    return this.change((list) => {
+      const x = list.find((j) => j.id === job.id)
+      if (x) Object.assign(x, patch, { updatedAt: this.now() })
+      else list.push({ ...job, ...patch })
+    })
   }
 
   private async keeper(path: string, body: unknown) {

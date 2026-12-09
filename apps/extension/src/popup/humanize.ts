@@ -16,6 +16,13 @@ export interface HumanError {
 type Rule = [RegExp, string | ((m: RegExpMatchArray) => string), boolean?]
 
 const RULES: Rule[] = [
+  // first: the relay has the transaction, whatever stopped the action afterwards. Never "nothing was sent" here
+  [/earlier try went through/i, 'Your earlier try went through, so no second one was made. Check your balance, and do it again only if you want another one.'],
+  [/may still go through.*takes its notes again after (.+?)\.?$/i,
+    (m) => `The relay service refused this, but it may still go through. Check your balance or Activity first. The same again works only after ${m[1]}.`],
+  [/refused.*may still go through/i, 'The relay service refused this, but it may still go through. Check your balance or Activity before you try again.'],
+  [/may still go through/i, 'The relay service gave no clear answer. This may still go through: check your balance or Activity before you try again.'],
+
   // wallet / onboarding
   [/^wrong password$/i, 'Wrong password. Check the keyboard layout and Caps Lock, then try again.', true],
   [/too many attempts, wait (\d+) s/i, (m) => `Too many wrong passwords. Wait ${m[1]} seconds, then try again.`, true],
@@ -45,6 +52,7 @@ const RULES: Rule[] = [
   // balances and amounts
   [/insufficient private balance/i, 'Not enough in your private balance for this amount, fees included. Try a smaller amount.', true],
   [/^not enough tokens$/i, 'Not enough of this token on your public account. Lower the amount or add funds first.', true],
+  [/not enough HYPE for the network fee of this deposit/i, 'Not enough HYPE on this public account for the network fee, so the deposit was not sent. Add a little HYPE (0.005 is enough) and try again.', true],
   [/exceeds the balance of the account|insufficient funds/i, 'Not enough HYPE on this public account to pay the network fee.'],
   [/amount is smaller than the relayer fee/i, 'This amount is smaller than the network fee. Enter a larger amount.', true],
   [/note too small to split|nothing to sell/i, 'There is nothing (or too little) of this token in your private balance to do that.'],
@@ -54,7 +62,8 @@ const RULES: Rule[] = [
   [/RouteCheckError|not the adapter|is not allowed in a Sotto swap|calldata|unknown swap target|takes nothing out/i,
     'The swap route failed the wallet\'s safety check, so nothing was sent. Try again in a moment.'],
   [/ticket was proved on a root/i, 'A pre-proved ticket was out of date. Try again: the wallet proves a fresh one.'],
-  [/quote expired|quote is outdated|price moved/i, 'The price changed since the quote. Get a new quote and try again.'],
+  [/more than what was confirmed/i, 'The network fee changed since the quote. Nothing was sent: check the new amounts and try again.'],
+  [/quote expired|quote is outdated|price moved|^slippage: the price is/i, 'The price changed since the quote. Get a new quote and try again.'],
 
   // relayer (the service that submits private transactions)
   [/temporarily refused after a failed attempt; retry after ([^ (]+)/i,
@@ -62,7 +71,7 @@ const RULES: Rule[] = [
   [/RELAYER_FEE_TOO_HIGH/, 'The relay fee is unusually high right now, so the wallet stopped. Nothing was sent; try again later.'],
   [/RELAYER_FEE_UNPRICEABLE|relayer cannot price this token/i, 'The relay cannot take its fee in this token. Keep a little private WHYPE for fees, then try again.'],
   [/RELAYER_NOT_TRUSTED/, 'The relay service is not the expected one, so the wallet stopped. Check the relayer URL in Settings.'],
-  [/relayer tx timeout/i, 'The relay did not confirm in time. It may still go through: Sync in a minute before you try again.'],
+  [/relayer tx timeout/i, 'The relay did not confirm in time. It may still go through: check your balance or Activity before you try again.'],
   [/^relayer (4\d\d)/i, 'The relay service refused this transaction. Nothing was sent. Sync and try again.'],
   [/^relayer \d+|no relayer URL/i, 'The relay service is not responding. Nothing was sent; try again in a minute.'],
 

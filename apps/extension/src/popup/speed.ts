@@ -155,11 +155,11 @@ export function preparedSlot(hint: HTMLElement, onState?: (s: PreparedSlotState)
   return slot
 }
 
-/** relay the prepared transaction `id`, else (none, or it is gone) the normal call; `path` says which ran */
-export async function submitOr(id: string | null, normal: () => Promise<any>): Promise<any> {
+/** relay the prepared transaction `id` (a swap: within the `limit` on screen), else (none, or it is gone) the normal call; `path` says which ran */
+export async function submitOr(id: string | null, normal: () => Promise<any>, limit?: unknown): Promise<any> {
   if (id) {
     try {
-      return { ...(await call('submitPrepared', { id })), path: 'prepared' }
+      return { ...(await call('submitPrepared', limit ? { id, limit } : { id })), path: 'prepared' }
     } catch (e) {
       if (!/prepared transaction is gone/i.test(String((e as Error)?.message))) throw e
       return { ...(await normal()), path: 'fallback' }

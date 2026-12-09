@@ -40,7 +40,7 @@ test('prepared send refused "Input is already spent": nullifiers re-synced, rese
   assert.equal(w.prepReserved.size, 0, 'no reservation left on spent notes')
 })
 
-test('"Input is already spent" with a lagging indexer: refused inputs avoided until it catches up; other reservations on spent notes released', async () => {
+test('"Input is already spent" with a lagging indexer: waits until it catches up, refused inputs avoided; other reservations on spent notes released', async () => {
   const fee = relayerFee('transfer', GWEI)
   const m = mockVault({
     notes: [{ amount: E18, token: WHYPE }, { amount: E18, token: WHYPE }, { amount: E18, token: WHYPE }, { amount: 10n ** 16n, token: WHYPE }, { amount: 10n ** 16n, token: WHYPE }, { amount: 10n ** 16n, token: WHYPE }],
@@ -60,13 +60,19 @@ test('"Input is already spent" with a lagging indexer: refused inputs avoided un
   // the other device spent p2's notes (the indexer already shows them) and p1's notes (the indexer lags: not yet)
   m.env.spentNullifiers = r2.map((k) => toHex(byKey(k).nullifier).toLowerCase())
   m.env.submitErrorOnce = { status: 400, body: { error: 'simulation failed: execution reverted: Input is already spent' } }
+  // until the index shows p1's notes spent, other notes could pay a second time: nothing else is used meanwhile
+  setTimeout(() => {
+    assert.equal(m.env.submitted.length, 1)
+    for (const k of r1) {
+      const until = w.suspect.get(k)
+      assert.ok(until && until - Date.now() > 5 * 60_000, 'refused input not shown spent yet: avoided until the index catches up, not 1 min')
+    }
+    m.env.spentNullifiers = [...m.env.spentNullifiers!, ...[...r1].map((k) => toHex(byKey(k).nullifier).toLowerCase())]
+  }, 200)
   const r = await p1.submit()
   assert.equal(r.reproved, true)
+  const [a, b] = m.env.submitted.map((s) => nullifiersOf(s.body))
+  assert.ok(!a.some((n) => b.includes(n)), 'the first proof is dead: other notes')
   for (const k of r2) assert.ok(!w.prepReserved.has(k), 'reservation of a note known spent released at once')
-  for (const k of r1) {
-    if (!byKey(k)) continue
-    const until = w.suspect.get(k)
-    assert.ok(until && until - Date.now() > 5 * 60_000, 'refused input not shown spent yet: avoided until the index catches up, not 1 min')
-  }
   p2.cancel?.()
 })

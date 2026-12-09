@@ -9,10 +9,12 @@ import { icon, tokenAvatar, usd, amount, pageHead, segmented, overlay, shortAddr
 import { stageBox, PRIVATE_STEPS, SHIELD_STEPS } from './stage'
 import { preparedSlot, submitOr, timed, validAmount, untilIncluded } from './speed'
 import type { Ctx } from './wallet'
+import { maxPublic } from './max'
 import { WHYPE_ARRIVES, isPrivateHype } from './whype'
 import { qrSvgPath } from '@sotto/wallet-core/qr'
 import { withdrawWarnings, wavesHint, wavesHintText } from '@sotto/wallet-core/privacyHints'
 import { orderCreatePage } from './orders'
+import { contactsField, contactsPage } from './contacts'
 
 /** a private recipient: a sotto1… address, a sotto: payment link (address + key) or an @name */
 const isPrivateTo = (v: string) => v.startsWith('sotto1') || v.startsWith('sotto:') || v.startsWith('@')
@@ -130,6 +132,8 @@ export function sendPage(ctx: Ctx) {
     const amt = h('input', { class: 'amount-input sm', inputmode: 'decimal', placeholder: '0', 'data-testid': 'send-amount' }) as HTMLInputElement
     const usdLine = h('span', { class: 'muted' })
     const kind = h('div', { class: 'kindline', 'data-testid': 'send-kind' })
+    // contacts: pick a recipient, see the name of a saved one, save a new one after the send
+    const book = contactsField(to, { kinds: () => (side === 'private' ? ['private', 'public'] : ['public']), manage: () => contactsPage(ctx, () => sendPage(ctx)) })
     // a withdrawal's public amount is rounded (privacy audit #3): shown, with its warnings, before anything is signed
     const preview = h('div', { class: 'preview', 'data-testid': 'unshield-preview' })
     /**
@@ -197,7 +201,31 @@ export function sendPage(ctx: Ctx) {
     const stage = stageBox(PRIVATE_STEPS)
     const btn = h('button', { class: 'primary full', 'data-testid': 'send' }, 'Send') as HTMLButtonElement
     const tf = tokenField((t) => { tok = t; classify(); showPreview(); edit() })
-    const max = h('button', { class: 'chip', onclick: () => { if (tok) { amt.value = amount(tok.balance, tok.decimals, tok.decimals).replace(/,/g, ''); classify(); showPreview(); edit() } } }, 'Max')
+    /** Max leaves the fee: the relayer's on the private side (it is taken from the same balance), the network's for HYPE */
+    let maxed = '' // what Max put in: the gas-drop box changes the fee, so it is worked out again
+    let maxSeq = 0
+    const fillMax = async () => {
+      const t = tok
+      if (!t) return
+      const my = ++maxSeq
+      const s = side
+      const v = to.value.trim()
+      const before = amt.value
+      let n: bigint = t.balance
+      if (s === 'public') n = maxPublic(t, 'send')
+      else {
+        const feeKind = isPrivateTo(v) ? 'transfer' : gas.checked ? 'withdraw_gas' : 'withdraw'
+        const most = await call('maxPrivate', { token: t.token, kind: feeKind }).catch(() => null)
+        if (most !== null) n = BigInt(most)
+      }
+      if (my !== maxSeq || tok !== t || side !== s || amt.value !== before) return // the form changed meanwhile
+      amt.value = maxed = amount(n, t.decimals, t.decimals).replace(/,/g, '')
+      classify()
+      if (n === 0n) usdLine.textContent = 'This balance does not cover the fee.'
+      showPreview()
+      edit()
+    }
+    const max = h('button', { class: 'chip', 'data-testid': 'send-max', onclick: () => void fillMax() }, 'Max')
 
     const classify = () => {
       const v = to.value.trim()
@@ -252,9 +280,9 @@ export function sendPage(ctx: Ctx) {
         ? call('prepareSend', { token: t.token, decimals: t.decimals, to: v, amount: a })
         : call('prepareUnshield', { token: t.token, decimals: t.decimals, to: v, amount: a, gasDrop: gas.checked }))
     }
-    to.oninput = () => { classify(); showPreview(); edit() }
+    to.oninput = () => { classify(); showPreview(); edit(); if (maxed && amt.value === maxed) void fillMax() } // a withdrawal costs more than a private send
     amt.oninput = () => { classify(); showPreview(); edit() }
-    gas.addEventListener('change', edit)
+    gas.addEventListener('change', () => { if (maxed && amt.value === maxed) void fillMax(); else edit() })
 
     const load = holdingsLoader(tf, () => side)
     btn.onclick = action(btn, box, async () => {
@@ -287,6 +315,7 @@ export function sendPage(ctx: Ctx) {
         const hash = await call('sendPublic', { token: tok.token, decimals: tok.decimals, to: v, amount: a })
         done.textContent = `Sent ✓ ${shortAddr(hash)}`
       } else throw new Error('Enter a sotto1… or @name (private) or a 0x address.')
+      book.offer(v)
       void load()
     }, 'Sending…')
 
@@ -297,9 +326,9 @@ export function sendPage(ctx: Ctx) {
         h('span', { class: 'field-label' }, 'From'),
         segmented([['private', 'Private balance'], ['public', 'Public account']] as const, side, (v) => { side = v; void load(); classify(); showPreview(); edit() }, 'send-from'),
         tf.el,
-        h('span', { class: 'field-label' }, 'To'), to, kind,
+        h('div', { class: 'field-label-row' }, h('span', { class: 'field-label' }, 'To'), book.button), to, book.line, kind,
         h('span', { class: 'field-label' }, 'Amount'), h('div', { class: 'amount-row' }, amt, max), usdLine, preview,
-        whypeNote, gasRow, box, stage.el, done, ready,
+        whypeNote, gasRow, box, stage.el, done, book.saveEl, ready,
         h('div', { class: 'sticky-cta' }, btn)),
     ]
   })
@@ -352,7 +381,7 @@ export function shieldPage(ctx: Ctx) {
       tok = t
       wrapNote.textContent = t?.token === 'native' ? 'HYPE is wrapped to WHYPE automatically (up to 3 transactions). Keep a little HYPE for network fees.' : ''
     })
-    const max = h('button', { class: 'chip', onclick: () => { if (tok) amt.value = amount(tok.balance, tok.decimals, tok.decimals).replace(/,/g, '') } }, 'Max')
+    const max = h('button', { class: 'chip', 'data-testid': 'shield-max', onclick: () => { if (tok) amt.value = amount(maxPublic(tok, 'shield'), tok.decimals, tok.decimals).replace(/,/g, '') } }, 'Max')
     amt.oninput = () => { usdLine.textContent = tok?.priceUsd && Number(amt.value) > 0 ? usd(Number(amt.value) * tok.priceUsd) : '' }
     btn.onclick = action(btn, box, async () => {
       done.textContent = ''

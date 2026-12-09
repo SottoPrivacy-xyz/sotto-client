@@ -10,6 +10,8 @@ import { setIdleLine } from './stage'
 import { humanText } from './humanize'
 import { renderWallet } from './wallet'
 import { iconsReady } from './ui'
+import { DAPP_VIEWS, confirmGuard, dappFrame } from './dappWindow'
+import { syncTheme } from './theme'
 
 // ------------------------------------------------------------------ helpers
 
@@ -25,8 +27,10 @@ function mount(...nodes: Child[]) {
 }
 
 document.title = BRAND.name
-document.documentElement.style.setProperty('--accent', BRAND.colors.accent)
-document.documentElement.style.setProperty('--accent-ink', BRAND.colors.accentInk)
+// the light theme's accent; the dark theme has its own lighter one (popup.css)
+document.documentElement.style.setProperty('--brand-accent', BRAND.colors.accent)
+document.documentElement.style.setProperty('--brand-accent-ink', BRAND.colors.accentInk)
+syncTheme()
 /** where this page runs: the toolbar popup (360 x 600), Chrome's side panel (sidepanel.html), a full tab, a window */
 const inPanel = document.body.classList.contains('sidepanel')
 if (route().startsWith('approve/')) document.body.classList.add('approval')
@@ -222,9 +226,11 @@ const KIND_TITLE: Record<string, string> = {
   unlock: 'Unlock request', connect: 'Connect request', personalSign: 'Signature request', typedData: 'Signature request',
   transaction: 'Transaction request', addChain: 'Add network',
   sottoConnect: 'Sotto Connect', sottoSession: 'Start trading session', sottoAction: 'Confirm trade',
+  dappConnect: 'Connect request', dappAddress: 'Address request', dappPayment: 'Payment request', dappSwap: 'Swap request',
 }
 const APPROVE_LABEL: Record<string, string> = {
   connect: 'Connect', transaction: 'Confirm', addChain: 'Add network', sottoConnect: 'Connect', sottoSession: 'Start session', sottoAction: 'Confirm',
+  dappConnect: 'Connect', dappAddress: 'Share address', dappPayment: 'Pay', dappSwap: 'Swap',
 }
 const SESSION_KIND_TEXT: Record<string, string> = {
   swap: 'Swaps from your private balance',
@@ -242,18 +248,21 @@ function verdictBox(title: string, r: { verdict: string; findings: { level: stri
     r.findings.map((f) => h('div', { class: 'finding', 'data-code': f.code }, h('span', { class: `dot ${f.level}` }), h('span', null, f.message))))
 }
 
-async function renderApproval(id: string) {
-  mount(h('p', { class: 'muted loading' }, 'Checking the request…'))
+/** `whole`: the window is already there, without the part that the wallet still works out */
+async function renderApproval(id: string, whole = false) {
+  if (!whole) mount(h('p', { class: 'muted loading' }, 'Checking the request…'))
   let a: any
   try {
-    a = await call('approvalGet', { id })
+    a = await call('approvalGet', { id, whole })
   } catch (e) {
     mount(h('h1', null, 'Request closed'), h('p', { class: 'muted' }, humanText(e)), h('button', { class: 'full', onclick: () => window.close() }, 'Close'))
     return
   }
   const host = new URL(a.origin).host
+  const isDapp = String(a.kind).startsWith('dapp')
+  const title = [logo(), h('span', { class: 'muted' }, KIND_TITLE[a.kind] ?? a.kind)]
   const header = [
-    h('div', { class: 'row' }, logo(), h('span', { class: 'muted' }, KIND_TITLE[a.kind] ?? a.kind)),
+    h('div', { class: 'row' }, title),
     h('div', { class: 'card' }, h('div', { class: 'muted' }, 'From'), h('div', { class: 'origin', 'data-testid': 'origin' }, host), h('div', { class: 'mono muted' }, a.origin)),
     verdictBox('Site check', a.report?.domain),
   ]
@@ -261,16 +270,20 @@ async function renderApproval(id: string) {
 
   // locked: unlock first, then show the actual request
   if (!a.accounts) {
-    mount(...header, h('div', { class: 'card' }, unlockForm(() => {
+    const form = (text: string) => h('div', { class: 'card' }, unlockForm(() => {
       if (a.kind === 'unlock') window.close() // the worker resolves "unlock" requests by itself
       else void renderApproval(id)
-    }, `${host} wants to use your wallet. Unlock to continue.`)), h('div', { class: 'actions' }, reject))
+    }, text))
+    if (isDapp || !a.official) mount(dappFrame({ title, origin: a.origin, mid: [form('This site wants to use your wallet. Unlock to continue.'), verdictBox('Site check', a.report?.domain)], end: [h('div', { class: 'actions' }, reject)] }))
+    else mount(...header, form(`${host} wants to use your wallet. Unlock to continue.`), h('div', { class: 'actions' }, reject))
     return
   }
   if (a.kind === 'unlock') {
     window.close()
     return
   }
+
+  if (isDapp) return renderDapp(a, title, reject)
 
   const body: Child[] = []
   let risk: any = null
@@ -289,7 +302,8 @@ async function renderApproval(id: string) {
         return { cb, el: h('label', { class: 'check' }, cb, `${x.name} · ${short(x.address)}`) }
       })
       body.push(h('div', { class: 'card' }, h('div', { class: 'muted' }, 'Public accounts this site will see'), boxes.map((b: any) => b.el)),
-        h('p', { class: 'muted' }, `The site will see these addresses and their public activity on ${a.chain?.name ?? 'this network'}. It will not see your private balance or your other accounts.`))
+        h('p', { class: 'muted' }, `The site will see these addresses and their public activity on ${a.chain?.name ?? 'this network'}. It will not see your private balance or your other accounts.`),
+        a.privateSite ? h('div', { class: 'verdict caution', 'data-testid': 'link-warning' }, h('strong', null, 'This site uses your private wallet'), 'If you also show it a public account, it can link that account to your private address and payments.') : null)
       getArgs = () => ({ id, accounts: boxes.filter((b: any) => b.cb.checked).map((b: any) => b.cb.value) })
       break
     }
@@ -401,6 +415,47 @@ async function renderApproval(id: string) {
   }
   mount(...header, ...body, ack, box,
     h('div', { class: 'actions' }, reject, hardBlock ? h('span', { class: 'err', style: 'flex:2' }, 'Blocked for your safety: this signature would give away your private balance.') : approve))
+}
+
+/** a third-party site's request (dappWindow.ts): fixed layout, and a click guard on the confirm button */
+function renderDapp(a: any, title: Child[], reject: HTMLElement) {
+  const view = DAPP_VIEWS[a.kind as keyof typeof DAPP_VIEWS](a.payload, !!a.loading)
+  const danger = a.report?.domain?.verdict === 'danger' || !!view.danger
+  const site = verdictBox('Site check', a.report?.domain)
+  const siteDanger = a.report?.domain?.verdict === 'danger'
+  const box = errBox()
+  const end: Child[] = []
+  if (view.blocked) end.push(h('div', { class: 'actions' }, reject, h('span', { class: 'err', style: 'flex:2' }, 'Reject this request to close it.')))
+  else if (a.loading) {
+    // no guard, no checkbox yet: the second of quiet starts when every number is there
+    end.push(h('div', { class: 'actions' }, reject, h('button', { class: 'primary', 'data-testid': 'approve', disabled: true }, APPROVE_LABEL[a.kind])))
+    void renderApproval(a.id, true)
+  } else {
+    const approve = h('button', { class: 'primary', 'data-testid': 'approve', disabled: true }, danger ? 'Approve anyway' : APPROVE_LABEL[a.kind]) as HTMLButtonElement
+    let acked = !danger
+    let busy = false
+    const update = () => { approve.disabled = busy || !acked || !guard?.ready() }
+    let guard: ReturnType<typeof confirmGuard> | undefined
+    const run = action(approve, box, async () => {
+      await call('approvalResolve', { id: a.id })
+      window.close()
+    }, 'Approving…')
+    approve.onclick = async () => {
+      if (busy || !acked || !guard?.ready()) return
+      busy = true
+      await run()
+      busy = false
+      update()
+    }
+    if (danger) {
+      const cb = h('input', { type: 'checkbox', 'data-testid': 'ack' }) as HTMLInputElement
+      cb.onchange = () => { acked = cb.checked; guard?.restart() }
+      end.push(h('label', { class: 'check' }, cb, 'I understand the risk and want to continue'))
+    }
+    end.push(box, h('div', { class: 'actions' }, reject, approve))
+    guard = confirmGuard(update)
+  }
+  mount(dappFrame({ title, network: a.payload.network, origin: a.origin, top: view.top, mid: siteDanger ? [site, ...view.mid] : [...view.mid, site], end }))
 }
 
 void render().catch((e) => mount(h('div', { style: 'padding-top:44px' }, hero()), h('h2', null, 'The wallet could not start'), errorBlock(e, () => location.reload())))

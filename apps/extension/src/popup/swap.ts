@@ -6,6 +6,9 @@
  *                Hyperliquid         spot tokens on HyperCore: fund the one-time trading account, then a spot buy
  *
  * The token picker searches by name, symbol or 0x address; every entry carries its tag (Main, Meme, Hyperliquid spot…).
+ *
+ * Elysium also swaps FROM THE PUBLIC ADDRESS (From: Public): tokens that were never made private, swapped by the
+ * public account itself (wallet-core publicSwap.ts: KyberSwap like private swaps, HYPE ⇄ WHYPE 1:1). Public on chain.
  */
 import { isAddress } from 'viem'
 import { h, call, errBox, setErr, action, type Child } from './dom'
@@ -15,10 +18,14 @@ import { humanText } from './humanize'
 import { preparedSlot, submitOr, timed, validAmount, untilIncluded } from './speed'
 import { orderCreatePage } from './orders'
 import { withdrawWarnings } from '@sotto/wallet-core/privacyHints'
+import { costRows } from '../shared/swapLimit'
 import type { Ctx } from './wallet'
 
 /** the Swap page re-reads a cached private balance older than this (fresh profile: no reading at all) */
 const PAY_WITH_MAX_AGE_MS = 60_000
+
+/** the Elysium quote on screen is renewed this often while the form stays as it is */
+const REQUOTE_MS = 15_000
 
 type Dest = 'elysium' | 'hyperevm' | 'hyperliquid'
 
@@ -42,6 +49,12 @@ const DEST_NOTE: Record<Dest, string> = {
   hyperliquid: "This account and its trades are public on Hyperliquid and visibly funded from the Sotto pool. It isn't linked to your wallet.",
 }
 
+/** Elysium, From: Public — the line that replaces the vault note */
+const PUBLIC_NOTE = 'Public swap: it goes out from your public address, so the address, the tokens and the amounts are visible on-chain. Gas is paid in HYPE from that address.'
+
+/** which balance an Elysium swap spends */
+type FromAcct = 'private' | 'public'
+
 /** HyperEVM: USDC only (Relay USDC -> USDC; HYPE needs a WHYPE route on Relay first) */
 const BRIDGE_TOKENS = ['USDC']
 
@@ -49,6 +62,12 @@ export function swapPage(ctx: Ctx, preset?: { dest?: Dest; to?: Tok }) {
   ctx.page((back) => {
     let dest: Dest = preset?.dest ?? 'elysium'
     let balances: any[] = []
+    /** the public address's tokens (HYPE native and WHYPE are separate rows), for From: Public */
+    let publicBalances: any[] = []
+    let fromAcct: FromAcct = 'private'
+    const isPublic = () => dest === 'elysium' && fromAcct === 'public'
+    /** the From: Public quote on screen: the swap keeps to its minimum */
+    let pubShown: { key: string; minOut: string; at: number } | null = null
     let from: any = null
     let to: Tok | null = preset?.to ?? null
     let recipientMode: 'fresh' | 'own' = 'fresh'
@@ -57,7 +76,11 @@ export function swapPage(ctx: Ctx, preset?: { dest?: Dest; to?: Tok }) {
      * and failure; the click sends only when it still matches the form, and the worker checks the same again
      */
     let bridgeQuote: { id: string; to: string; amount: string; token: string; recipient: string; feeVisible?: boolean } | null = null
+    /** the Elysium quote on screen: the swap keeps to its `limit` (what leaves, the fee, "at least") */
+    let shown: { key: string; limit: unknown; at: number } | null = null
     let quoteSeq = 0
+    /** a quote for the form as it is now is on its way (also while the edit settles) */
+    let quoting = false
     const bridgeForm = () => ({ to: recipientMode === 'own' ? addr.value.trim() : 'fresh', amount: amt.value.trim(), token: from?.token ?? '' })
     const matchesForm = (q: NonNullable<typeof bridgeQuote>) => {
       const f = bridgeForm()
@@ -65,6 +88,8 @@ export function swapPage(ctx: Ctx, preset?: { dest?: Dest; to?: Tok }) {
     }
 
     const destSel = segmented([['elysium', 'Elysium'], ['hyperevm', 'HyperEVM'], ['hyperliquid', 'Hyperliquid']] as const, dest, (v) => { dest = v; to = null; sync() }, 'swap-dest')
+    const acctSel = segmented([['private', 'Private balance'], ['public', 'Public address']] as const, fromAcct, (v) => { fromAcct = v; from = null; sync() }, 'swap-from-account')
+    const acctRow = h('div', { class: 'dest-row' }, h('span', { class: 'field-label' }, 'From'), acctSel)
     const amt = h('input', { class: 'amount-input', inputmode: 'decimal', placeholder: '0', autocomplete: 'off', 'data-testid': 'swap-amount' }) as HTMLInputElement
     const fromBtn = h('button', { class: 'token-btn', 'data-testid': 'swap-from' })
     const toBtn = h('button', { class: 'token-btn', 'data-testid': 'swap-to' })
@@ -82,7 +107,7 @@ export function swapPage(ctx: Ctx, preset?: { dest?: Dest; to?: Tok }) {
     const go = h('button', { class: 'primary full', 'data-testid': 'swap' }, 'Review') as HTMLButtonElement
     // a token on Elysium: its take-profit / stop-loss order in one click (Orders tab, client-side order on this device)
     const tpsl = h('button', { class: 'link-btn', 'data-testid': 'swap-tpsl', hidden: true }) as HTMLButtonElement
-    const orderable = () => dest === 'elysium' && !!to?.address && to.address !== 'native' && isAddress(to.address) && !['WHYPE', 'HYPE'].includes(to.symbol)
+    const orderable = () => dest === 'elysium' && fromAcct === 'private' && !!to?.address && to.address !== 'native' && isAddress(to.address) && !['WHYPE', 'HYPE'].includes(to.symbol)
     tpsl.onclick = () => { if (orderable()) orderCreatePage(ctx, { kind: 'exit', token: { address: to!.address!, symbol: to!.symbol, decimals: to!.decimals } }) }
     // speed: an Elysium swap is proved while the form is edited (once the token to receive is known); the click only
     // relays it. While this page is open the wallet keeps the relayer, tickets, tree counters and the token's quotes warm
@@ -91,7 +116,7 @@ export function swapPage(ctx: Ctx, preset?: { dest?: Dest; to?: Tok }) {
     // itself), a click works but proves first, so the button says "warming up"
     let warming = false
     const drawGo = () => {
-      go.textContent = (dest === 'elysium' ? 'Swap privately' : dest === 'hyperevm' ? 'Send to HyperEVM' : 'Buy on Hyperliquid') + (warming && dest === 'elysium' ? ' · warming up' : '')
+      go.textContent = (isPublic() ? 'Swap from public address' : dest === 'elysium' ? 'Swap privately' : dest === 'hyperevm' ? 'Send to HyperEVM' : 'Buy on Hyperliquid') + (warming && dest === 'elysium' ? ' · warming up' : '')
       go.setAttribute('data-warming', warming && dest === 'elysium' ? '1' : '0')
     }
     const prep = preparedSlot(ready, (s) => {
@@ -102,7 +127,7 @@ export function swapPage(ctx: Ctx, preset?: { dest?: Dest; to?: Tok }) {
     const swapParams = () => ({ tokenIn: from?.token ?? '', tokenOut: outAddr(), amount: amt.value.trim(), decimals: from?.decimals })
     const prepKey = () => {
       const p = swapParams()
-      return dest === 'elysium' && from && to && p.tokenOut && validAmount(p.amount) ? `${p.tokenIn}:${p.tokenOut}:${p.amount}` : null
+      return dest === 'elysium' && fromAcct === 'private' && from && to && p.tokenOut && validAmount(p.amount) ? `${p.tokenIn}:${p.tokenOut}:${p.amount}` : null
     }
     const warm = setInterval(() => {
       if (!go.isConnected) {
@@ -112,6 +137,9 @@ export function swapPage(ctx: Ctx, preset?: { dest?: Dest; to?: Tok }) {
         return
       }
       if (dest !== 'elysium') return
+      // From: Public: fresh numbers every REQUOTE_MS while the form stays as it is (no private wallet to keep warm)
+      if (fromAcct === 'public') { if (pubShown && Date.now() - pubShown.at > REQUOTE_MS && !go.disabled) void quote(); return }
+      if (shown && Date.now() - shown.at > REQUOTE_MS && !go.disabled) void requote()
       const token = to?.address && isAddress(to.address) ? to.address : undefined
       void call('warm', token ? { token } : {}).catch(() => void call('warmTickets').catch(() => {}))
     }, 1_500)
@@ -120,11 +148,11 @@ export function swapPage(ctx: Ctx, preset?: { dest?: Dest; to?: Tok }) {
       b.replaceChildren(...(t ? [tokenAvatar(t.symbol, 24, { address: (t as any).address && (t as any).address !== 'native' ? (t as any).address : (t as any).token !== 'native' ? (t as any).token : undefined, ...((t as any).group === 'hlSpot' ? { hl: `${t.symbol}_spot` } : {}) }), h('b', null, t.symbol)] : [h('span', { class: 'muted' }, placeholder)]), icon('down', 16))
 
     const pickFrom = () => {
-      const opts = balances.filter((b) => dest === 'elysium' || (dest === 'hyperevm' ? BRIDGE_TOKENS.includes(b.symbol) : b.symbol === 'USDC'))
+      const opts = isPublic() ? publicBalances : balances.filter((b) => dest === 'elysium' || (dest === 'hyperevm' ? BRIDGE_TOKENS.includes(b.symbol) : b.symbol === 'USDC'))
       const list = h('div', { class: 'picker-list' }, ...(opts.length ? opts.map((b) => h('button', {
         class: 'pick-row', onclick: () => { from = b; close(); sync() },
-      }, tokenAvatar(b.symbol), h('span', { class: 'pick-main' }, h('b', null, b.symbol), h('span', { class: 'muted' }, 'Private balance')),
-        h('span', { class: 'pick-right' }, amount(BigInt(b.balance), b.decimals)))) : [h('p', { class: 'muted pad' }, 'Nothing in your private balance that can go this way yet.')]))
+      }, tokenAvatar(b.symbol), h('span', { class: 'pick-main' }, h('b', null, b.symbol), h('span', { class: 'muted' }, isPublic() ? 'Public address' : 'Private balance')),
+        h('span', { class: 'pick-right' }, amount(BigInt(b.balance), b.decimals)))) : [h('p', { class: 'muted pad' }, isPublic() ? 'Nothing on your public address to swap yet.' : 'Nothing in your private balance that can go this way yet.')]))
       const close = overlay(h('div', { class: 'sheet-box' }, h('div', { class: 'sheet-head' }, h('b', null, 'Pay with'), h('button', { class: 'icon-btn', 'aria-label': 'Close', onclick: () => close() }, icon('close'))), list))
     }
     const pickTo = () => tokenPicker(dest, (t) => {
@@ -145,8 +173,11 @@ export function swapPage(ctx: Ctx, preset?: { dest?: Dest; to?: Tok }) {
       clearTimeout(qt)
       // any edit invalidates the quote on screen at once (not after the debounce)
       bridgeQuote = null
+      shown = null
+      pubShown = null
       quoteSeq++
-      if (dest === 'hyperevm') plan.replaceChildren()
+      quoting = true
+      plan.replaceChildren()
       qt = setTimeout(() => void quote(), 350)
     }
     amt.oninput = quoteSoon
@@ -161,9 +192,48 @@ export function swapPage(ctx: Ctx, preset?: { dest?: Dest; to?: Tok }) {
         recipientMode === 'own' ? addr : h('p', { class: 'hint' }, 'A new account of this wallet (its own public and private address) receives it: nothing ties it to the accounts you already use.'))
     }
 
+    const showSwap = (key: string, q: any) => {
+      const dec = to?.decimals ?? 18
+      const ok = BigInt(q.amountOut) > 0n
+      shown = ok && q.limit ? { key, limit: q.limit, at: Date.now() } : null
+      toAmt.textContent = ok ? amount(BigInt(q.amountOut), dec) : 'No route'
+      plan.replaceChildren(...(shown && from ? [stepList(costRows(q, from))] : []))
+      toSub.textContent = ok ? `${q.minOut ? `at least ${amount(BigInt(q.minOut), dec)} · ` : ''}via ${q.route} · 0.3% fee included` : ''
+    }
+    /** From: Public: what the quote and the swap are for ('native' = HYPE; WHYPE stays WHYPE) */
+    const publicForm = () => ({ tokenIn: from?.token ?? '', tokenOut: to?.address ?? '', amount: amt.value.trim(), decimals: from?.decimals })
+    const publicKey = (f: ReturnType<typeof publicForm>) => `public:${f.tokenIn}:${f.tokenOut}:${f.amount}`
+    const showPublic = (key: string, q: any) => {
+      const dec = to?.decimals ?? 18
+      pubShown = q.problem ? null : { key, minOut: q.minOut, at: Date.now() }
+      toAmt.textContent = amount(BigInt(q.amountOut), dec)
+      toSub.textContent = q.kind === 'kyber' ? `at least ${amount(BigInt(q.minOut), dec)} · via ${q.route} · no Sotto fee` : `${q.route} · no fee`
+      plan.replaceChildren(stepList([
+        ...(q.needsApproval ? [['Approval first', `exactly ${amt.value.trim()} ${from?.symbol ?? ''} for the router`] as [string, string]] : []),
+        ['Network fee', `up to ${amount(BigInt(q.gasCostWei), 18)} HYPE from your public address`],
+        ...(q.kind === 'kyber' ? [['Slippage', `${q.slippageBps / 100}%`] as [string, string]] : []),
+      ]), ...(q.problem ? [h('div', { class: 'warnline', 'data-testid': `swap-public-${q.problem.reason}` }, icon('alert', 16), h('span', null, q.problem.message))] : []))
+    }
+    /** new numbers for the same form (it stayed open, or they did not hold any more); the old ones stay until they are there */
+    async function requote() {
+      const my = quoteSeq
+      const key = prepKey()
+      if (!key) return
+      if (shown) shown.at = Date.now()
+      const q = await call('swapQuote', { ...swapParams(), live: true }).catch(() => null)
+      if (q && my === quoteSeq && key === prepKey() && box.isConnected) showSwap(key, q)
+    }
+
     async function quote() {
       const my = ++quoteSeq
+      quoting = true
+      await readQuote(my).finally(() => { if (my === quoteSeq) quoting = false })
+    }
+
+    async function readQuote(my: number) {
       bridgeQuote = null
+      shown = null
+      pubShown = null
       setErr(box, null)
       plan.replaceChildren()
       toAmt.textContent = '0'
@@ -174,12 +244,19 @@ export function swapPage(ctx: Ctx, preset?: { dest?: Dest; to?: Tok }) {
       prep.update(key, () => call('prepareSwap', swapParams()))
       if (!from || !v || !(Number(v) > 0)) return
       try {
-        if (dest === 'elysium') {
+        if (isPublic()) {
+          if (!to) return
+          toAmt.textContent = '…'
+          const form = publicForm()
+          const q = await call('publicSwapQuote', form)
+          if (my !== quoteSeq) return // a newer edit or quote: this answer is stale
+          showPublic(publicKey(form), q)
+        } else if (dest === 'elysium') {
           if (!to) return
           toAmt.textContent = '…'
           const q = await call('swapQuote', { tokenIn: from.token, tokenOut: to.address === 'native' ? 'WHYPE' : to.address, amount: v, decimals: from.decimals })
-          toAmt.textContent = BigInt(q.amountOut) > 0n ? amount(BigInt(q.amountOut), to.decimals ?? 18) : 'No route'
-          toSub.textContent = BigInt(q.amountOut) > 0n ? `via ${q.route} · 0.3% fee included` : ''
+          if (my !== quoteSeq) return // a newer edit or quote: this answer is stale
+          showSwap(key ?? '', q)
         } else if (dest === 'hyperevm') {
           toAmt.textContent = '…'
           if (recipientMode === 'own' && !isAddress(addr.value.trim())) { toAmt.textContent = '0'; return }
@@ -221,13 +298,41 @@ export function swapPage(ctx: Ctx, preset?: { dest?: Dest; to?: Tok }) {
       const v = amt.value.trim()
       if (!from) throw new Error('Choose what to pay with.')
       if (!(Number(v) > 0)) throw new Error('Enter an amount.')
-      if (dest === 'elysium') {
+      if (isPublic()) {
+        if (!to) throw new Error('Choose the token to receive.')
+        const form = publicForm()
+        // the swap keeps to the minimum on screen, so there has to be one for this form
+        const seen = pubShown && pubShown.key === publicKey(form) ? pubShown : null
+        if (!seen) {
+          const loading = quoting
+          if (!loading) void quote()
+          throw new Error(`${loading ? 'The price is still loading' : 'There is no price for this swap that can go out now'}. Check the amounts when they appear, then click again.`)
+        }
+        const r = await call('publicSwap', { ...form, minOut: seen.minOut, symbolIn: from.symbol, symbolOut: to.symbol }).catch((e) => {
+          void quote()
+          throw e
+        })
+        done.textContent = `Swapped ✓ ${shortAddr(r.hash)}${r.approveHash ? ' · approval sent first' : ''} · from your public address`
+        amt.value = ''
+        void loadBalances(true)
+        quoteSoon()
+      } else if (dest === 'elysium') {
         if (!to) throw new Error('Choose the token to receive.')
         const key = prepKey()
-        const id = key ? prep.take(key) : null
+        // the swap keeps to the numbers on screen, so there have to be some for this form
+        const limit = shown && key && shown.key === key ? shown.limit : undefined
+        if (!key || !limit) {
+          const loading = quoting
+          if (!loading) void quote()
+          throw new Error(`${loading ? 'The price is still loading' : 'There was no price for this swap, so the wallet asks again'}. Check the amounts when they appear, then click again.`)
+        }
+        const id = prep.take(key)
         const t0 = performance.now()
         const r = await timed('swap', stage, id ? 'Sending the prepared proof…' : 'Preparing the private proof…',
-          () => submitOr(id, () => call('swapPrivate', { tokenIn: from.token, tokenOut: to!.address === 'native' ? 'WHYPE' : to!.address, amount: v, decimals: from.decimals })))
+          () => submitOr(id, () => call('swapPrivate', { tokenIn: from.token, tokenOut: to!.address === 'native' ? 'WHYPE' : to!.address, amount: v, decimals: from.decimals, limit }), limit)).catch((e) => {
+            void requote()
+            throw e
+          })
         done.textContent = `Swapped ✓ ${shortAddr(r.hash)} · ${(untilIncluded(stage, t0) / 1000).toFixed(2)} s${r.viaTicket ? ' · instant' : ''}`
       } else if (dest === 'hyperevm') {
         if (recipientMode === 'own' && !isAddress(addr.value.trim())) throw new Error('Enter the 0x address on HyperEVM.')
@@ -250,7 +355,8 @@ export function swapPage(ctx: Ctx, preset?: { dest?: Dest; to?: Tok }) {
 
     function sync() {
       if (from && dest !== 'elysium' && !(dest === 'hyperevm' ? BRIDGE_TOKENS.includes(from.symbol) : from.symbol === 'USDC')) from = null
-      if (!from) from = balances.find((b) => (dest === 'elysium' ? true : dest === 'hyperevm' ? BRIDGE_TOKENS.includes(b.symbol) : b.symbol === 'USDC')) ?? null
+      if (from && !(isPublic() ? publicBalances : balances).includes(from)) from = null
+      if (!from) from = isPublic() ? (publicBalances[0] ?? null) : balances.find((b) => (dest === 'elysium' ? true : dest === 'hyperevm' ? BRIDGE_TOKENS.includes(b.symbol) : b.symbol === 'USDC')) ?? null
       tokenBtn(fromBtn, from, 'Select')
       if (dest === 'hyperevm') {
         to = from ? { id: 'bridge', symbol: from.symbol === 'WHYPE' ? 'HYPE' : from.symbol, name: '', group: 'main', tag: 'HyperEVM', priceUsd: from.priceUsd, change24hPct: null } : null
@@ -259,10 +365,13 @@ export function swapPage(ctx: Ctx, preset?: { dest?: Dest; to?: Tok }) {
       tokenBtn(toBtn, to, 'Select token')
       tpsl.hidden = !orderable()
       tpsl.replaceChildren(icon('clock', 14), `Set TP / SL for ${to?.symbol ?? ''}`)
-      fromBal.textContent = from ? `Private: ${amount(BigInt(from.balance), from.decimals)} · Max` : ''
+      fromBal.textContent = from ? `${isPublic() ? 'Public' : 'Private'}: ${amount(BigInt(from.balance), from.decimals)} · Max` : ''
+      fromBal.title = isPublic() ? 'Use the whole public balance' : 'Use the whole private balance'
+      acctRow.hidden = dest !== 'elysium'
       drawGo()
-      note.replaceChildren(icon(dest === 'elysium' ? 'shieldCheck' : 'info', 16), h('span', null, DEST_NOTE[dest]))
-      note.className = `note ${dest === 'elysium' ? 'private' : 'public'}`
+      const priv = dest === 'elysium' && !isPublic()
+      note.replaceChildren(icon(priv ? 'shieldCheck' : 'info', 16), h('span', isPublic() ? { 'data-testid': 'swap-public-visible' } : null, isPublic() ? PUBLIC_NOTE : DEST_NOTE[dest]))
+      note.className = `note ${priv ? 'private' : 'public'}`
       drawRecipient()
       quoteSoon()
     }
@@ -271,10 +380,16 @@ export function swapPage(ctx: Ctx, preset?: { dest?: Dest; to?: Tok }) {
     // shown at once; without one (fresh profile, a restarted worker, Home's sync not finished) or when it is old,
     // the page reads the private balance itself instead of offering nothing to pay with
     const fill = (p: any) => {
+      const keep = from ? { token: from.token, pub: isPublic() } : null
       balances = p.rows.filter((r: any) => BigInt(r.private) > 0n && r.token !== 'native')
         .map((r: any) => ({ token: r.token, symbol: r.symbol, decimals: r.decimals, balance: r.private, priceUsd: r.priceUsd }))
+      publicBalances = p.rows.filter((r: any) => BigInt(r.public) > 0n)
+        .map((r: any) => ({ token: r.token, symbol: r.symbol, decimals: r.decimals, balance: r.public, priceUsd: r.priceUsd }))
+      // the same token stays chosen after a re-read
+      if (keep && keep.pub === isPublic()) from = (keep.pub ? publicBalances : balances).find((b) => b.token === keep.token) ?? null
       sync()
     }
+    const loadBalances = (fresh = false) => call('portfolio', { sync: fresh }).then((p: any) => { if (box.isConnected) fill(p) }).catch(() => {})
     void call('portfolio', { sync: false }).then((p: any) => {
       fill(p)
       if (p.private?.ok && (p.private.syncing || !p.private.syncedAt || Date.now() - p.private.syncedAt > PAY_WITH_MAX_AGE_MS))
@@ -286,6 +401,7 @@ export function swapPage(ctx: Ctx, preset?: { dest?: Dest; to?: Tok }) {
       pageHead('Swap', back),
       h('div', { class: 'pagebody' },
         h('div', { class: 'dest-row' }, h('span', { class: 'field-label' }, 'To network'), destSel),
+        acctRow,
         h('div', { class: 'swap-box' },
           h('div', { class: 'swap-side' }, h('div', { class: 'swap-side-head' }, h('span', { class: 'field-label' }, 'You pay'), fromBal),
             h('div', { class: 'swap-line' }, amt, fromBtn), fromUsd),

@@ -3,6 +3,7 @@
  * rules are unit-tested without Chrome. `origin` always comes from Chrome (port.sender.origin), never from the page.
  */
 import { getAddress, isAddress, isHex, type Hex } from 'viem'
+import { parseLabel } from '@sotto/wallet-core/connectDapps'
 import { ERR, rpcError } from '../shared/errors'
 import { hexChain, type NetworkConfig } from '../shared/networks'
 import type { Permissions } from './permissions'
@@ -252,10 +253,12 @@ export function parseAddChain(p: any): NetworkConfig {
   if (typeof cur.symbol !== 'string' || !/^[A-Za-z0-9.]{1,12}$/.test(cur.symbol)) invalid('nativeCurrency.symbol is required (1-12 chars)')
   if (cur.decimals !== 18) invalid('nativeCurrency.decimals must be 18')
   const explorer = Array.isArray(p.blockExplorerUrls) ? p.blockExplorerUrls.find((u: unknown) => typeof u === 'string' && /^https:\/\//.test(u)) : undefined
-  const name = typeof p.chainName === 'string' ? p.chainName.slice(0, 40) : `Chain ${chainId}`
+  // both names are printed in approval windows: the rules of a payment label (no control, bidirectional, invisible characters)
+  const text = (v: unknown, what: string, max: number) => (typeof v === 'string' ? parseLabel([...v.normalize('NFC')].slice(0, max).join(''), what, max) : undefined)
+  const name = text(p.chainName, 'chainName', 40) ?? `Chain ${chainId}`
   return {
     chainId, name, rpcUrl, explorer,
-    currency: { name: typeof cur.name === 'string' ? cur.name.slice(0, 20) : cur.symbol, symbol: cur.symbol, decimals: 18 },
+    currency: { name: text(cur.name, 'nativeCurrency.name', 20) ?? cur.symbol, symbol: cur.symbol, decimals: 18 },
     tokens: [], builtin: false,
   }
 }

@@ -153,8 +153,17 @@ export interface Order {
   note?: string
   /** do not retry before this time (after a failure) */
   retryAt?: number
-  /** a part is being submitted right now (persisted BEFORE the submission: a crash leaves it for reconciliation) */
-  inFlight?: { at: number; reason: string; amount: string; expect?: string; hash?: string }
+  /**
+   * a part is being submitted right now (persisted BEFORE the submission: a crash leaves it for reconciliation).
+   * `recorded`: the executor tells before every hand-over, so without `handed` nothing of this try has left the wallet.
+   * On an order that cancel() / pause() returned it means: a part was already on its way and may still go through
+   */
+  inFlight?: { at: number; reason: string; amount: string; expect?: string; hash?: string; recorded?: true; handed?: true }
+  /**
+   * transactions of the part being worked on that a relayer got and that may still land (public fingerprints). A relayer
+   * that refused one may have kept it: the next try of the part excludes them all, or finds that one of them landed
+   */
+  relayed?: RelayedPart[]
   /** consecutive price checks that met the condition (an order arms only after `confirmSamples` of them) */
   samples?: number
   /**
@@ -195,7 +204,27 @@ export interface OutFloor {
 /** one timeline mark of a submission (`submitted`, `relayer-sent` with the hash, `included`...) */
 export type ExecMark = { mark: string; hash?: string }
 
-export interface ExecOptions {
+/** the public fingerprints of one transaction handed to a relayer (client SpendFingerprints) */
+export interface RelayedPart {
+  nullifiers: `0x${string}`[]
+  commitments: `0x${string}`[]
+  /** a ticket: which of its orders it was */
+  order?: `0x${string}`
+  /** a withdrawal to a one-time address: where it goes (a retry of the same part keeps it) */
+  to?: Address
+  freshIndex?: number
+}
+
+/** how a part is kept from landing twice (client RelayOptions): earlier tries to exclude, and a record before each submission */
+export interface ExactlyOnce {
+  conflictWith?: readonly RelayedPart[]
+  /** awaited right before each hand-over; when it throws (the order was cancelled), nothing is handed over */
+  beforeRelay?: (a: RelayedPart) => Promise<void>
+  /** the same for what the wallet sends to prepare the part (merging its own notes) */
+  mayRelay?: () => Promise<void>
+}
+
+export interface ExecOptions extends ExactlyOnce {
   slippageBps: number
   /** the order's level as a floor of the output (limit / TP / capped DCA / TWAP / snipe) */
   floor?: OutFloor
@@ -205,10 +234,15 @@ export interface ExecOptions {
 
 /** what the engine asks the wallet to do (one ordinary private action each) */
 export interface OrderExecutor {
+  /**
+   * every call awaits `beforeRelay` before each hand-over. Only then can cancel() stop a part that is being prepared, and
+   * only then is a part that an interrupted wallet left without a hand-over known to be unsent
+   */
+  readonly recordsHandover?: boolean
   buy(token: Address, payToken: Address, amount: bigint, o: ExecOptions): Promise<{ hash: string }>
   /** sell `amount` (exact, base units) or `fractionBps` of the current position */
   sell(token: Address, payToken: Address, how: { amount?: bigint; fractionBps?: number }, o: ExecOptions): Promise<{ hash: string }>
-  withdraw(token: Address, amount: bigint, to: Address | 'fresh', o: { gasDrop: boolean; onMark?: (m: ExecMark) => void }): Promise<{ hash: string; to?: Address; freshIndex?: number }>
+  withdraw(token: Address, amount: bigint, to: Address | 'fresh', o: { gasDrop: boolean; onMark?: (m: ExecMark) => void } & ExactlyOnce): Promise<{ hash: string; to?: Address; freshIndex?: number }>
   /** private balance of `token` (sells of a share / exit sanity) */
   balance?(token: Address): Promise<bigint>
 }
@@ -217,6 +251,8 @@ export interface OrderExecutor {
 export interface OrderStore {
   get(key: string): Promise<string | null>
   set(key: string, value: string): Promise<void>
+  /** resolves once everything set so far survives a crash (absent: `set` itself is durable) */
+  flush?(): void | Promise<void>
 }
 
 export type OrderEvent =
@@ -270,11 +306,16 @@ export interface OrderEngineOptions {
    */
   reconcile?: (x: Order) => Promise<{ hash: string } | null>
   /**
-   * cross-context exclusion (several tabs / workers on ONE store): every pass and every change runs inside it, and
-   * re-reads the store first, so two contexts never fire the same part and never overwrite each other's changes.
-   * The site wallet passes a Web Locks (`navigator.locks`) exclusive lock per wallet.
+   * cross-context exclusion (several tabs / workers on ONE store): every pass runs inside it, submissions included, so
+   * two contexts never fire the same part, and a part that a pass finds in flight was interrupted.
+   * The site wallet passes a Web Locks (`navigator.locks`) exclusive lock per wallet, the SDK one per store and account.
    */
   exclusive?: <T>(fn: () => Promise<T>) => Promise<T>
+  /**
+   * goes with `exclusive`: ANOTHER lock, held only to read, change and write the orders. With it a cancel takes effect
+   * during a pass, from any context; without it every change waits until the pass is over
+   */
+  changes?: <T>(fn: () => Promise<T>) => Promise<T>
 }
 
 export const ORDER_DEFAULTS = {
@@ -293,18 +334,28 @@ export const ORDER_DEFAULTS = {
   sizeBackoffMaxMs: 3_600_000,
   snipeMaxLossBps: 2_000,
   maxPeakJumpBps: 2_000,
+  /** a price without an answer after this time is given up */
+  priceMs: 15_000,
+  /** a pass waits this long for a price; the order is looked at again in the next pass */
+  passWaitMs: 3_000,
+  /** price checks at the same time */
+  priceLanes: 4,
+  /** a part that is not handed over after this time is given up (and tried again) */
+  partMs: 5 * 60_000,
 } as const
 
 /** the decision on a failed submission: did it certainly spend nothing? (then a retry is safe) */
 export function outcomeUnknown(e: unknown, seen: { submitted: boolean; hash?: string }): boolean {
-  if ((e as { code?: unknown })?.code === 'OUTCOME_UNKNOWN') return true
+  // the wallet says it itself: something it handed over may still land. When the relayer refused all of it, the next try
+  // may go out, because it excludes what was handed over (ExactlyOnce)
+  if ((e as { code?: unknown })?.code === 'OUTCOME_UNKNOWN') return (e as { refused?: unknown }).refused !== true
   if ((e as { hash?: unknown })?.hash && (e as { retryable?: unknown })?.retryable === false) return true
   if (!seen.submitted && !seen.hash) return false
   const msg = String((e as Error)?.message ?? e)
   if (/\breverted\b/i.test(msg)) return false // reverted on chain as a whole: nothing spent
   // a refusal = a 4xx answer of the relayer, or an explicit error in its stream before 'sent' ("relayer: ...").
   // A 5xx (a gateway 502 / 504 in front of the relayer) says nothing about whether it sent: unknown (review round 3 R2)
-  const refused = (e as { code?: unknown })?.code === 'NOTES_COOLDOWN' || /^relayer 4\d\d:/.test(msg) || /^relayer: /.test(msg) || /RELAYER_[A-Z_]+/.test(msg)
+  const refused = ['NOTES_COOLDOWN', 'EARLIER_NOTES_BUSY', 'ORDER_STILL_VALID'].includes(String((e as { code?: unknown })?.code)) || /^relayer 4\d\d:/.test(msg) || /^relayer: /.test(msg) || /RELAYER_[A-Z_]+/.test(msg)
   return !(refused && !seen.hash)
 }
 
@@ -314,6 +365,9 @@ export class OrderError extends Error {
     this.name = 'OrderError'
   }
 }
+
+/** the order or the engine was stopped before this part was handed over */
+class CalledOff extends Error {}
 
 // ------------------------------------------------------------------ serialisation
 
@@ -502,6 +556,20 @@ export function validateSpec(s: OrderSpec, now: number): void {
 
 // ------------------------------------------------------------------ the engine
 
+/** `at`: when (unix ms); `p`: undefined when it took too long */
+interface Asked {
+  at: number
+  done?: true
+  p: Promise<Price | null | undefined>
+}
+
+const DONE = (order: Order): OrderEvent | undefined => (order.status === 'done' ? { type: 'done', order } : undefined)
+
+/** wait for all of them, then throw the first error: nothing goes on when the pass is over */
+async function all(ps: Promise<void>[]): Promise<void> {
+  for (const r of await Promise.allSettled(ps)) if (r.status === 'rejected') throw r.reason
+}
+
 export class OrderEngine {
   private orders = new Map<string, Order>()
   private loaded?: Promise<void>
@@ -528,11 +596,14 @@ export class OrderEngine {
   }
 
   load(): Promise<void> {
-    return (this.loaded ??= this.readStore())
+    // with other contexts around only a look: a part in flight may be theirs, and the next pass, in the lock, judges it
+    return (this.loaded ??= this.o.exclusive ? this.refresh() : this.parseStore().then((m) => {
+      this.orders = m
+      return this.judge()
+    }))
   }
 
-  /** (re)read every order from the store; parts left in flight by a stopped wallet are reconciled, never re-sent */
-  /** the stored orders as a new map (nothing reconciled, nothing assigned) */
+  /** the stored orders as a new map */
   private async parseStore(): Promise<Map<string, Order>> {
     const raw = await this.o.store.get(this.key)
     const next = new Map<string, Order>()
@@ -543,52 +614,154 @@ export class OrderEngine {
     return next
   }
 
-  private async readStore(): Promise<void> {
-    const next = await this.parseStore()
-    let changed = false
-    for (const ord of next.values()) {
-      if (ord.inFlight) {
-        // the wallet stopped while this part was being submitted: it may have landed
-        const found = await this.o.reconcile?.(ord).catch(() => null)
-        const f = ord.inFlight
-        if (found) this.filled(ord, { hash: found.hash }, f.reason, BigInt(f.amount), undefined)
-        else this.unknownOutcome(ord, f.hash, 'the wallet stopped while a part was being sent; its outcome is unknown')
-        changed = true
-      }
-    }
-    this.orders = next
-    if (changed) await this.save()
+  /** reads and changes of this engine, one after the other */
+  private tail: Promise<unknown> = Promise.resolve()
+  private queued<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.tail.then(fn)
+    this.tail = run.catch(() => {})
+    return run
   }
 
-  /** a change / pass: inside the cross-context lock (re-reading the store first) when there is one */
-  private locked<T>(fn: () => Promise<T>): Promise<T> {
-    if (!this.o.exclusive) return this.load().then(fn)
-    return this.o.exclusive(async () => {
-      this.busy++
-      try {
-        this.loaded = this.readStore()
-        await this.loaded
-        return await fn()
-      } finally {
-        this.busy--
-      }
-    })
+  private refresh(): Promise<void> {
+    return this.queued(async () => void (this.orders = await this.parseStore()))
   }
 
   /**
-   * reads see what other contexts wrote: a SNAPSHOT of the store (no reconciliation: a part in flight elsewhere is
-   * not ours to judge), never assigned to the engine's own map, so a read can never swap the orders under a pass or a
-   * change running in the lock
+   * Read the orders, change them, write them: the only way they are written. Nothing in it waits for a network, so a user's
+   * change never waits for a pass. `fn` throws before it changes anything, or not at all
    */
+  private change<T>(fn: (m: Map<string, Order>) => T): Promise<T> {
+    return this.queued(() => (this.o.changes ?? ((run) => run()))(async () => {
+      const m = this.o.exclusive ? await this.parseStore() : this.orders
+      const r = fn(m)
+      await this.o.store.set(this.key, JSON.stringify([...m.values()].map(orderToJson)))
+      this.orders = m
+      return r
+    }))
+  }
+
+  /** a change that the user asked for */
+  private async byUser<T>(fn: (m: Map<string, Order>) => T): Promise<T> {
+    if (!this.o.exclusive) await this.load()
+    return this.o.exclusive && !this.o.changes ? this.o.exclusive(() => this.change(fn)) : this.change(fn)
+  }
+
+  /** what a pass found out about an order, together with what the user did to it meanwhile */
+  private merged(cur: Order, x: Order): Order {
+    const y = structuredClone(x)
+    // a cancelled order stays cancelled; a paused one may have come to its end
+    if (cur.status !== 'active' && (cur.status !== 'paused' || x.status === 'active')) y.status = cur.status
+    if (y.status !== 'active') y.fireAt = undefined
+    return y
+  }
+
+  /** store the work of a pass on one order, then tell what happened (also when the store fails) */
+  private async commit(x: Order, events: ((o: Order) => OrderEvent | undefined)[] = []): Promise<void> {
+    let now = x
+    try {
+      await this.change((m) => {
+        const cur = m.get(x.id)
+        if (cur) m.set(x.id, (now = this.merged(cur, x)))
+      })
+    } finally {
+      for (const e of events) {
+        const ev = e(structuredClone(now))
+        if (ev) this.emit(ev)
+      }
+    }
+  }
+
+  /**
+   * Parts left in flight by a wallet that stopped (crash, closed tab); only for who runs the pass, then nobody is sending them.
+   * One that was certainly not handed over goes back to the start. Any other may have landed: looked up, never sent again
+   */
+  private async judge(): Promise<void> {
+    for (const cur of [...this.orders.values()]) {
+      const f = cur.inFlight
+      if (!f) continue
+      const x = structuredClone(cur)
+      if (f.recorded && !f.handed) {
+        this.disarm(x)
+        await this.commit(x)
+        continue
+      }
+      const found = await this.o.reconcile?.(x).catch(() => null)
+      await this.commit(x, found
+        ? this.filled(x, { hash: found.hash }, f.reason, BigInt(f.amount), undefined)
+        : this.unknownOutcome(x, f.hash, 'the wallet stopped while a part was being sent; its outcome is unknown'))
+    }
+  }
+
+  /** nothing of the part was sent: its condition is checked again from the start */
+  private disarm(x: Order) {
+    x.inFlight = undefined
+    x.fireAt = undefined
+    x.fireReason = undefined
+    x.samples = 0
+    x.updatedAt = this.now()
+  }
+
+  /** reads see what other contexts wrote: with several of them a snapshot of the store */
   private async forRead(): Promise<Map<string, Order>> {
-    if (this.o.exclusive && !this.running && this.busy === 0) return this.parseStore()
+    if (this.o.exclusive) return this.parseStore()
     await this.load()
     return this.orders
   }
-  private busy = 0
 
-  /** record a submitted part */
-  private filled(x: Order, r: { hash: string; to?: Address; freshIndex?: number }, reason: string, amount: bigint, share: number | undefined) {
+  /** an order for the caller. A stopped one says whether a part of it was already on its way */
+  private shown(x: Order): Order {
+    const y = structuredClone(x)
+    if (!y.inFlight || (y.status !== 'cancelled' && y.status !== 'paused')) return y
+    if (y.inFlight.recorded && !y.inFlight.handed) delete y.inFlight // called off before it leaves
+    else y.note = `A part of this order was already on its way and may still go through. ${y.status === 'paused' ? 'Nothing more is sent until you resume it.' : 'Nothing more is sent.'}`
+    return y
+  }
+
+  /** ends the waiting of a pass when the engine is stopped */
+  private readonly waits = new Set<() => void>()
+
+  /** `p`, or undefined when it takes longer than `ms` or the engine is stopped */
+  private soon<T>(p: Promise<T>, ms: number): Promise<T | undefined> {
+    return new Promise((ok, no) => {
+      const done = () => {
+        clearTimeout(t)
+        this.waits.delete(end)
+      }
+      const end = () => {
+        done()
+        ok(undefined)
+      }
+      const t = setTimeout(end, this.halted ? 0 : ms)
+      this.waits.add(end)
+      p.then((v) => (done(), ok(v)), (e) => (done(), no(e)))
+    })
+  }
+
+  /** prices asked for and not used yet */
+  private readonly asked = new Map<string, Asked>()
+
+  /**
+   * A price; null: no route; undefined: no answer yet. A slow one holds up the pass once, for a moment: the answer is used by
+   * the next pass, and one that comes too late never
+   */
+  private async askPrice(token: Address, pay: Address, side: QuoteSide): Promise<Price | null | undefined> {
+    const k = `${token.toLowerCase()}:${pay.toLowerCase()}:${side}`
+    let q = this.asked.get(k)
+    if (q?.done && Date.now() - q.at > ORDER_DEFAULTS.priceMs) q = undefined
+    const first = !q
+    if (!q) {
+      const ask = (async () => this.o.feed.price(token, pay, side))().catch(() => null)
+      const mine: Asked = { at: Date.now(), p: this.soon(ask, ORDER_DEFAULTS.priceMs) }
+      void mine.p.then(() => (mine.done = true))
+      this.asked.set(k, (q = mine))
+    }
+    const p = await this.soon(q.p, first ? ORDER_DEFAULTS.passWaitMs : 0)
+    if (q.done) this.asked.delete(k)
+    return p
+  }
+
+  /** record a submitted part; returns what to tell once it is stored */
+  private filled(x: Order, r: { hash: string; to?: Address; freshIndex?: number }, reason: string, amount: bigint, share: number | undefined): ((o: Order) => OrderEvent | undefined)[] {
     const now = this.now()
     x.fills.push({
       at: now, hash: r.hash, amount: amount.toString(), reason, ...(x.lastPrice !== undefined ? { price: x.lastPrice } : {}), ...(share !== undefined ? { fractionBps: share } : {}),
@@ -601,20 +774,25 @@ export class OrderEngine {
     x.fireAt = undefined
     x.fireReason = undefined
     x.inFlight = undefined
+    x.relayed = undefined
     x.samples = 0
     x.sizeMisses = undefined
     x.sizeRetryAt = undefined
     x.updatedAt = now
     if (x.slots) x.slots.shift()
-    this.emit({ type: 'submitted', order: structuredClone(x), hash: r.hash, reason })
-    if (!x.slots || !x.slots.length) this.finish(x)
+    const last = !x.slots?.length
+    if (last) this.finish(x)
+    return [(order) => ({ type: 'submitted', order, hash: r.hash, reason }), ...(last ? [DONE] : [])]
   }
 
   /** a part may have landed: record it as unknown, advance past it and PAUSE the order (the user checks, then resumes) */
-  private unknownOutcome(x: Order, hash: string | undefined, error: string) {
+  private unknownOutcome(x: Order, hash: string | undefined, error: string): ((o: Order) => OrderEvent)[] {
     const f = x.inFlight
     x.fills.push({ at: this.now(), hash: hash ?? '', amount: f?.amount ?? '0', reason: f?.reason ?? 'unknown', unknown: true })
-    if (x.slots?.length) x.slots.shift()
+    if (x.slots?.length) {
+      x.slots.shift()
+      x.relayed = undefined // the next slot is another part
+    }
     x.inFlight = undefined
     x.fireAt = undefined
     x.fireReason = undefined
@@ -623,23 +801,19 @@ export class OrderEngine {
     x.note = `A part was sent but its outcome is unknown${hash ? ` (${hash})` : ''}. Check your balance and activity; resume only if it did not go through.`
     x.status = x.slots && !x.slots.length ? 'done' : 'paused'
     x.updatedAt = this.now()
-    this.emit({ type: 'outcome-unknown', order: structuredClone(x), ...(hash ? { hash } : {}), error })
-  }
-
-  private async save() {
-    await this.o.store.set(this.key, JSON.stringify([...this.orders.values()].map(orderToJson)))
+    return [(order) => ({ type: 'outcome-unknown', order, ...(hash ? { hash } : {}), error })]
   }
 
   /** every order, newest first (copies) */
   async list(): Promise<Order[]> {
     const m = await this.forRead()
-    return [...m.values()].sort((a, b) => b.createdAt - a.createdAt).map((x) => structuredClone(x))
+    return [...m.values()].sort((a, b) => b.createdAt - a.createdAt).map((x) => this.shown(x))
   }
 
   async get(id: string): Promise<Order | undefined> {
     const m = await this.forRead()
     const x = m.get(id)
-    return x ? structuredClone(x) : undefined
+    return x && this.shown(x)
   }
 
   /** active / paused orders */
@@ -647,11 +821,7 @@ export class OrderEngine {
     return (await this.list()).filter((x) => x.status === 'active' || x.status === 'paused')
   }
 
-  create(spec: OrderSpec): Promise<Order> {
-    return this.locked(() => this.createNow(spec))
-  }
-
-  private async createNow(spec: OrderSpec): Promise<Order> {
+  async create(spec: OrderSpec): Promise<Order> {
     const now = this.now()
     validateSpec(spec, now)
     const s = { ...spec, payToken: spec.payToken ?? (spec.kind === 'withdraw-waves' ? undefined : this.o.defaultPayToken) } as OrderSpec
@@ -688,66 +858,55 @@ export class OrderEngine {
       }
       ord.slots = scheduleSlots(now, s.durationMs, amounts.length, sj, this.random).map((at, i) => ({ at, amount: amounts[i] }))
     }
-    this.orders.set(ord.id, ord)
-    await this.save()
+    await this.byUser((m) => void m.set(ord.id, structuredClone(ord)))
     this.emit({ type: 'created', order: structuredClone(ord) })
-    return structuredClone(ord)
+    return ord
   }
 
-  private mustGet(id: string) {
-    const x = this.orders.get(id)
-    if (!x) throw new OrderError('UNKNOWN_ORDER', `no order ${id}`)
-    return x
+  /** the user stops or continues an order */
+  private async setStatus(id: string, from: readonly OrderStatus[], to: OrderStatus, type: 'cancelled' | 'paused' | 'resumed'): Promise<Order> {
+    const o = await this.byUser((m) => {
+      const x = m.get(id)
+      if (!x) throw new OrderError('UNKNOWN_ORDER', `no order ${id}`)
+      if (!from.includes(x.status)) throw new OrderError('ORDER_CLOSED', `order is ${x.status}`)
+      x.status = to
+      if (to !== 'active') x.fireAt = undefined
+      x.updatedAt = this.now()
+      return this.shown(x)
+    })
+    this.emit({ type, order: structuredClone(o) })
+    // a stopped order must not run again after a crash
+    if (to !== 'active') await this.o.store.flush?.()
+    return o
   }
 
+  /**
+   * Takes effect at once, also while a pass runs in this or another context: once it resolves, nothing more of the order is
+   * handed over. A part that was handed over before cannot be taken back: then the returned order has `inFlight` and a `note`,
+   * and the part appears in its `fills` when its outcome is known
+   */
   cancel(id: string): Promise<Order> {
-    return this.locked(async () => {
-    const x = this.mustGet(id)
-    if (x.status !== 'active' && x.status !== 'paused') throw new OrderError('ORDER_CLOSED', `order is ${x.status}`)
-    x.status = 'cancelled'
-    x.fireAt = undefined
-    x.updatedAt = this.now()
-    await this.save()
-    this.emit({ type: 'cancelled', order: structuredClone(x) })
-    return structuredClone(x)
-    })
+    return this.setStatus(id, ['active', 'paused'], 'cancelled', 'cancelled')
   }
 
+  /** like cancel(), until resume() */
   pause(id: string): Promise<Order> {
-    return this.locked(async () => {
-    const x = this.mustGet(id)
-    if (x.status !== 'active') throw new OrderError('ORDER_CLOSED', `order is ${x.status}`)
-    x.status = 'paused'
-    x.fireAt = undefined
-    x.updatedAt = this.now()
-    await this.save()
-    this.emit({ type: 'paused', order: structuredClone(x) })
-    return structuredClone(x)
-    })
+    return this.setStatus(id, ['active'], 'paused', 'paused')
   }
 
   resume(id: string): Promise<Order> {
-    return this.locked(async () => {
-    const x = this.mustGet(id)
-    if (x.status !== 'paused') throw new OrderError('ORDER_CLOSED', `order is ${x.status}`)
-    x.status = 'active'
-    x.updatedAt = this.now()
-    await this.save()
-    this.emit({ type: 'resumed', order: structuredClone(x) })
-    return structuredClone(x)
-    })
+    return this.setStatus(id, ['paused'], 'active', 'resumed')
   }
 
-  /** forget finished orders (done / cancelled / failed / expired) */
+  /** forget finished orders (done / cancelled / failed / expired); one whose last part is still on its way stays */
   clearClosed(): Promise<number> {
-    return this.locked(async () => {
-    let n = 0
-    for (const [id, x] of this.orders) if (x.status !== 'active' && x.status !== 'paused') {
-      this.orders.delete(id)
-      n++
-    }
-    if (n) await this.save()
-    return n
+    return this.byUser((m) => {
+      let n = 0
+      for (const [id, x] of m) if (x.status !== 'active' && x.status !== 'paused' && !x.inFlight) {
+        m.delete(id)
+        n++
+      }
+      return n
     })
   }
 
@@ -784,7 +943,15 @@ export class OrderEngine {
   private async runPass(): Promise<string[]> {
     this.running = true
     try {
-      return await this.locked(() => this.passNow())
+      if (!this.o.exclusive) {
+        await this.load()
+        return await this.passNow()
+      }
+      return await this.o.exclusive(async () => {
+        await this.refresh()
+        await this.judge()
+        return this.passNow()
+      })
     } finally {
       this.running = false
     }
@@ -792,60 +959,52 @@ export class OrderEngine {
 
   private async passNow(): Promise<string[]> {
     const sent: string[] = []
-    try {
-      const now = this.now()
-      const prices = new Map<string, Promise<Price | null>>()
-      const priceOf = (token: Address, pay: Address, side: QuoteSide) => {
-        const k = `${token.toLowerCase()}:${pay.toLowerCase()}:${side}`
-        let p = prices.get(k)
-        if (!p) {
-          p = this.o.feed.price(token, pay, side).catch(() => null)
-          prices.set(k, p)
-        }
-        return p
-      }
-      let dirty = false
-      for (const x of [...this.orders.values()]) {
-        if (this.halted) break
-        if (x.status !== 'active') continue
-        if (x.spec.expiresAt !== undefined && now >= x.spec.expiresAt) {
-          x.status = 'expired'
-          x.fireAt = undefined
-          x.updatedAt = now
-          dirty = true
-          this.emit({ type: 'expired', order: structuredClone(x) })
-          continue
-        }
-        if (x.retryAt !== undefined && now < x.retryAt) continue
-        // an armed trigger: submit once its random delay has passed
-        if (x.fireAt !== undefined) {
-          if (now < x.fireAt) continue
-          const h = await this.execute(x, x.fireReason ?? 'trigger')
-          await this.save() // after EVERY submission: a crash later in the pass never loses a fill
-          if (h) sent.push(h)
-          continue
-        }
-        const due = await this.check(x, now, priceOf)
-        if (due) dirty = true
-      }
-      if (dirty) await this.save()
-      // fire triggers whose delay is already over (zero-delay config / long passes)
-      for (const x of this.orders.values()) {
-        if (this.halted) break
-        if (x.status === 'active' && x.fireAt !== undefined && this.now() >= x.fireAt && (x.retryAt === undefined || this.now() >= x.retryAt)) {
-          const h = await this.execute(x, x.fireReason ?? 'trigger')
-          if (h) sent.push(h)
-          await this.save()
-        }
-      }
-    } finally {
-      // (the running flag is cleared by runPass)
+    const now = this.now()
+    const prices = new Map<string, Promise<Price | null | undefined>>()
+    const priceOf = (token: Address, pay: Address, side: QuoteSide) => {
+      const k = `${token.toLowerCase()}:${pay.toLowerCase()}:${side}`
+      let p = prices.get(k)
+      if (!p) prices.set(k, (p = this.askPrice(token, pay, side)))
+      return p
     }
+    // the pass works on copies: what the user does meanwhile is in the store (merged)
+    const work = [...this.orders.values()].filter((x) => x.status === 'active').map((x) => structuredClone(x))
+    const fire = async (xs: Order[]) => {
+      for (const x of xs) {
+        if (this.halted) return
+        const t = this.now()
+        if (x.status !== 'active' || x.fireAt === undefined || t < x.fireAt || (x.retryAt !== undefined && t < x.retryAt)) continue
+        const h = await this.execute(x, x.fireReason ?? 'trigger')
+        if (h) sent.push(h)
+      }
+    }
+    const look: Order[] = []
+    const armed: Order[] = []
+    for (const x of work) {
+      if (x.spec.expiresAt !== undefined && now >= x.spec.expiresAt) {
+        x.status = 'expired'
+        x.updatedAt = now
+        await this.commit(x, [(order) => (order.status === 'expired' ? { type: 'expired', order } : undefined)])
+      } else if (x.retryAt !== undefined && now < x.retryAt) continue
+      else (x.fireAt !== undefined ? armed : look).push(x)
+    }
+    // armed triggers first: submit those whose random delay has passed
+    await fire(armed)
+    // a token whose price does not come holds up one lane for a moment, not the others
+    const todo = [...look]
+    await all(Array.from({ length: ORDER_DEFAULTS.priceLanes }, async () => {
+      for (let x = todo.shift(); x && !this.halted; x = todo.shift()) {
+        if (await this.check(x, now, priceOf)) await this.commit(x)
+        else if (this.orders.has(x.id)) this.orders.set(x.id, this.merged(this.orders.get(x.id)!, x)) // the last price: not worth a write
+      }
+    }))
+    // fire triggers whose delay is already over (zero-delay config / long passes)
+    await fire(look)
     return sent
   }
 
   /** arm the order when its condition holds (for `confirmSamples` checks in a row); true when something changed */
-  private async check(x: Order, now: number, priceOf: (t: Address, p: Address, side: QuoteSide) => Promise<Price | null>): Promise<boolean> {
+  private async check(x: Order, now: number, priceOf: (t: Address, p: Address, side: QuoteSide) => Promise<Price | null | undefined>): Promise<boolean> {
     const s = x.spec
     const pay = (s.payToken ?? this.o.defaultPayToken) as Address
     const need = Math.max(1, this.o.confirmSamples ?? ORDER_DEFAULTS.confirmSamples)
@@ -871,6 +1030,7 @@ export class OrderEngine {
       const every = this.o.priceIntervalMs ?? 0
       if (every > 0 && x.lastCheckedAt !== undefined && now - x.lastCheckedAt < every) return undefined
       const p = await priceOf(s.token, pay, side)
+      if (p === undefined) return undefined
       x.lastPrice = p ?? undefined
       x.lastCheckedAt = now
       this.emit({ type: 'price', order: structuredClone(x), price: p })
@@ -889,6 +1049,7 @@ export class OrderEngine {
         if (p === null || (s.maxPrice !== undefined && (this.atSize(x, p, now) > s.maxPrice || !this.sizeGate(x, now, p, { max: s.maxPrice })))) return met(false, '')
         // an anti-snipe window / sniper fee / heavy tax: selling back right away would lose too much -> wait
         const back = await priceOf(s.token, pay, 'sell')
+        if (back === undefined) return false
         const loss = back === null ? 1 : 1 - back / p
         return met(loss <= (s.maxLossBps ?? ORDER_DEFAULTS.snipeMaxLossBps) / 10_000, 'first-liquidity', p)
       }
@@ -933,7 +1094,10 @@ export class OrderEngine {
               // a DCA slot above the cap is skipped, not chased
               x.slots!.shift()
               x.updatedAt = now
-              if (!x.slots!.length) this.finish(x)
+              if (!x.slots!.length) {
+                this.finish(x)
+                this.emit({ type: 'done', order: structuredClone(x) })
+              }
               return true
             }
             return false // TWAP: wait for the price to come back while the slot is due
@@ -949,7 +1113,6 @@ export class OrderEngine {
     x.status = 'done'
     x.fireAt = undefined
     x.updatedAt = this.now()
-    this.emit({ type: 'done', order: structuredClone(x) })
   }
 
   /** the reference price corrected by the last measured impact of the order's own size (no request) */
@@ -1005,10 +1168,10 @@ export class OrderEngine {
     const pay = (s.payToken ?? this.o.defaultPayToken) as Address
     if (!this.o.feed.quote) {
       // no full-size quotes: the reference price must still meet the level now
-      const p = await this.o.feed.price(s.token, pay, lv.side).catch(() => null)
+      const p = (await this.soon(this.o.feed.price(s.token, pay, lv.side).catch(() => null), ORDER_DEFAULTS.priceMs)) ?? null
       return p !== null && (lv.max === undefined || p <= lv.max) && (lv.min === undefined || p >= lv.min) ? undefined : { broken: true }
     }
-    const q = await this.o.feed.quote(s.token, pay, lv.side, amountIn).catch(() => null)
+    const q = await this.soon(this.o.feed.quote(s.token, pay, lv.side, amountIn).catch(() => null), ORDER_DEFAULTS.priceMs)
     if (!q || q.amountOut <= 0n || !(q.price > 0)) return { broken: true }
     // the local impact estimate for the next checks: what the order's size costs over the reference size
     if (x.lastPrice !== undefined && x.lastPrice > 0) x.impact = q.price / x.lastPrice
@@ -1020,8 +1183,9 @@ export class OrderEngine {
     return { out, per: q.amountIn }
   }
 
-  /** submit one part of `x`; returns the hash, or undefined (level broken now, retry later, or outcome unknown) */
+  /** submit one part of `x` and store how it ended; returns the hash, or undefined (called off, level broken now, retry later, or outcome unknown) */
   private async execute(x: Order, reason: string): Promise<string | undefined> {
+    if ((await this.forRead()).get(x.id)?.status !== 'active') return undefined
     const s = x.spec
     const pay = (s.payToken ?? this.o.defaultPayToken) as Address
     const slippageBps = s.slippageBps ?? ORDER_DEFAULTS.slippageBps
@@ -1035,11 +1199,23 @@ export class OrderEngine {
         // the transaction's hash is known: kept with the part at once, so a restart reconciles it by its exact hash
         if (x.inFlight && !x.inFlight.hash) {
           x.inFlight.hash = m.hash
-          void this.save().catch(() => {})
+          void this.commit(x).catch(() => {})
         }
       }
     }
-    try {
+    const records = !!this.o.executor.recordsHandover
+    /** something of this try left the wallet, or is about to */
+    let handed = false
+    /** why nothing more of it may leave */
+    let off: 'stopped' | 'late' | undefined
+    /** inside change(): asked before the part begins and right before each hand-over, so a cancel is seen or comes after it */
+    const goOn = (m: Map<string, Order>) => {
+      const cur = m.get(x.id)
+      if (!off && (this.halted || cur?.status !== 'active')) off = 'stopped'
+      if (off) throw new CalledOff(off === 'late' ? 'the part was not ready in time' : 'the order was stopped before this part was sent')
+      return cur!
+    }
+    const part = async (): Promise<{ r: { hash: string; to?: Address; freshIndex?: number } } | 'broken'> => {
       // the size that really trades
       switch (s.kind) {
         case 'limit-buy':
@@ -1067,22 +1243,48 @@ export class OrderEngine {
           // the level does not hold at the order's size now: disarm, keep watching, and back off before the next
           // order-size quote (1 min, 2, 4 ... at most 1 h; persisted with the order): the quote service never sees a
           // full-size quote on every check
-          x.fireAt = undefined
-          x.fireReason = undefined
-          x.samples = 0
+          if (this.halted) throw new CalledOff((off = 'stopped'))
+          this.disarm(x)
           x.sizeMisses = (x.sizeMisses ?? 0) + 1
           x.sizeRetryAt = this.now() + Math.min(ORDER_DEFAULTS.sizeBackoffMs * 2 ** (x.sizeMisses - 1), ORDER_DEFAULTS.sizeBackoffMaxMs)
-          x.updatedAt = this.now()
-          return undefined
+          return 'broken'
         }
         floor = f
       }
       // a share sell's amount is only known from the position: kept as `expect` so a reconciliation can match it
       let expect: bigint | undefined
       if (share !== undefined) expect = (((await this.o.executor.balance?.(s.token).catch(() => undefined)) ?? 0n) * BigInt(share)) / 10_000n
-      x.inFlight = { at: this.now(), reason, amount: amount.toString(), ...(expect ? { expect: expect.toString() } : {}) }
-      await this.save() // persisted BEFORE the submission: a crash leaves it for reconciliation, never a blind re-send
-      const o: ExecOptions = { slippageBps, onMark, ...(floor ? { floor } : {}) }
+      // persisted BEFORE the submission: a crash leaves it for reconciliation, never a blind re-send
+      await this.change((m) => {
+        const cur = goOn(m)
+        x.inFlight = { at: this.now(), reason, amount: amount.toString(), ...(expect ? { expect: expect.toString() } : {}), ...(records ? { recorded: true } : {}) }
+        m.set(x.id, this.merged(cur, x))
+      })
+      const once: ExactlyOnce = {
+        ...(x.relayed?.length ? { conflictWith: x.relayed } : {}),
+        mayRelay: () => this.change((m) => void goOn(m)),
+        beforeRelay: async (a) => {
+          const was = { handed, relayed: x.relayed, inFlight: x.inFlight }
+          handed = true
+          try {
+            await this.change((m) => {
+              const cur = goOn(m)
+              x.relayed = [...(x.relayed ?? []), { nullifiers: [...a.nullifiers], commitments: [...a.commitments], ...(a.order ? { order: a.order } : {}), ...(a.to ? { to: a.to } : {}), ...(a.freshIndex !== undefined ? { freshIndex: a.freshIndex } : {}) }]
+              x.inFlight = { ...x.inFlight!, handed: true }
+              m.set(x.id, this.merged(cur, x))
+            })
+            // on disk before it leaves: a process killed right after the hand-over must not find "not handed over" at its restart
+            await this.o.store.flush?.()
+          } catch (e) {
+            // not on record, so it is not handed over
+            handed = was.handed
+            x.relayed = was.relayed
+            x.inFlight = was.inFlight
+            throw e
+          }
+        },
+      }
+      const o: ExecOptions = { slippageBps, onMark, ...once, ...(floor ? { floor } : {}) }
       let r: { hash: string; to?: Address; freshIndex?: number }
       switch (s.kind) {
         case 'limit-buy':
@@ -1098,17 +1300,45 @@ export class OrderEngine {
           break
         case 'withdraw-waves': {
           const to = Array.isArray(s.to) ? s.to[x.fillsDone % s.to.length] : 'fresh'
-          r = await this.o.executor.withdraw(s.token, amount, to, { gasDrop: s.gasDrop ?? to === 'fresh', onMark })
+          r = await this.o.executor.withdraw(s.token, amount, to, { gasDrop: s.gasDrop ?? to === 'fresh', onMark, ...once })
           break
         }
       }
-      this.filled(x, r, reason, amount, share)
-      return r.hash
+      return { r }
+    }
+    let done: Awaited<ReturnType<typeof part>>
+    try {
+      const run = part()
+      done = records ? await new Promise((ok, no) => {
+        // nothing has left yet and nothing will: the pass need not wait for what still runs
+        const giveUp = (why: 'stopped' | 'late') => {
+          if (handed) return
+          off ??= why
+          end()
+          no(new CalledOff('the part was not ready in time'))
+        }
+        const halt = () => giveUp('stopped')
+        const t = setTimeout(giveUp, ORDER_DEFAULTS.partMs, 'late')
+        const end = () => {
+          clearTimeout(t)
+          this.waits.delete(halt)
+        }
+        this.waits.add(halt)
+        run.then(ok, no).finally(end)
+      }) : await run
     } catch (e) {
-      const msg = String((e as Error)?.message ?? e).split('\n')[0].slice(0, 240)
-      if (outcomeUnknown(e, seen)) {
+      if (off === 'stopped' && !handed) {
+        this.disarm(x)
+        await this.commit(x)
+        return undefined
+      }
+      const unknown = outcomeUnknown(e, seen)
+      // after a refusal the reason is what the user needs
+      const why = !unknown && (e as { code?: unknown })?.code === 'OUTCOME_UNKNOWN' ? ((e as Error).cause ?? e) : e
+      const msg = String((why as Error)?.message ?? why).split('\n')[0].slice(0, 240)
+      if (unknown) {
         // it may have landed: never retried by the engine
-        this.unknownOutcome(x, seen.hash ?? ((e as { hash?: string })?.hash || undefined), msg)
+        await this.commit(x, this.unknownOutcome(x, seen.hash ?? ((e as { hash?: string })?.hash || undefined), msg))
         return undefined
       }
       x.inFlight = undefined
@@ -1128,9 +1358,15 @@ export class OrderEngine {
           x.samples = 0
         } else x.fireAt = x.retryAt
       }
-      this.emit({ type: 'failed', order: structuredClone(x), error: msg, final })
+      await this.commit(x, [(order) => ({ type: 'failed', order, error: msg, final: order.status === 'failed' })])
       return undefined
     }
+    if (done === 'broken') {
+      await this.commit(x)
+      return undefined
+    }
+    await this.commit(x, this.filled(x, done.r, reason, amount, share))
+    return done.r.hash
   }
 
   // ---------------------------------------------------------------- driver
@@ -1164,6 +1400,7 @@ export class OrderEngine {
     this.halted = true
     if (this.timer) clearTimeout(this.timer)
     this.timer = undefined
+    for (const end of [...this.waits]) end()
   }
 
   get isRunning() {
@@ -1187,13 +1424,15 @@ export interface OrderWallet {
   quote(tokenIn: Address, tokenOut: Address, amountIn: bigint, o?: { shared?: boolean }): Promise<{ amountOut: bigint; route: string; amountIn: bigint }>
   /** `minOutPer`: the proof's minimum output is at least amountIn * out / per (the order's level) */
   /** `noPreempt`: an order fill is a BACKGROUND spend: it never takes a gas note back from the user's prepared trades */
-  swap(tokenIn: Address, tokenOut: Address, amountIn: bigint, o?: { slippageBps?: number; minOutPer?: OutFloor; onMark?: (m: ExecMark) => void; noPreempt?: boolean }): Promise<{ hash: `0x${string}` }>
-  sellFast(token: Address, fractionBps: number, o?: { slippageBps?: number; onMark?: (m: ExecMark) => void; noPreempt?: boolean }): Promise<{ hash: `0x${string}` }>
+  swap(tokenIn: Address, tokenOut: Address, amountIn: bigint, o?: { slippageBps?: number; minOutPer?: OutFloor; onMark?: (m: ExecMark) => void; noPreempt?: boolean } & ExactlyOnce): Promise<{ hash: `0x${string}` }>
+  sellFast(token: Address, fractionBps: number, o?: { slippageBps?: number; onMark?: (m: ExecMark) => void; noPreempt?: boolean } & ExactlyOnce): Promise<{ hash: `0x${string}` }>
   /** `to` undefined: the wallet picks its next fresh one-time address itself (and records it) */
-  unshieldTimed(token: Address, amount: bigint, to: Address | undefined, gasDrop?: boolean, o?: { onMark?: (m: ExecMark) => void; noPreempt?: boolean }): Promise<{ hash: `0x${string}` }>
+  unshieldTimed(token: Address, amount: bigint, to: Address | undefined, gasDrop?: boolean, o?: { onMark?: (m: ExecMark) => void; noPreempt?: boolean } & ExactlyOnce): Promise<{ hash: `0x${string}` }>
   balances(): Promise<{ token: Address; balance: bigint; decimals: number }[]>
   /** a new fresh one-time address WITH its index (the index recovers its key from the seed) */
   freshAddress?(): Promise<{ address: Address; index: number }>
+  /** see OrderExecutor.recordsHandover (VaultWalletAdapter does) */
+  readonly recordsHandover?: boolean
 }
 
 /**
@@ -1236,6 +1475,8 @@ export function walletPriceFeed(w: Pick<OrderWallet, 'quote'>, o: { decimals: (t
   }
 }
 
+const onceOf = (x: ExactlyOnce): ExactlyOnce => ({ ...(x.conflictWith ? { conflictWith: x.conflictWith } : {}), ...(x.beforeRelay ? { beforeRelay: x.beforeRelay } : {}), ...(x.mayRelay ? { mayRelay: x.mayRelay } : {}) })
+
 /**
  * The executor over the private wallet. Every call passes `onMark` through (the engine never retries a part that
  * reached the relayer) and the order's level as the proof's minimum output. `fresh` withdrawals go to a new one-time
@@ -1243,16 +1484,22 @@ export function walletPriceFeed(w: Pick<OrderWallet, 'quote'>, o: { decimals: (t
  */
 export function walletExecutor(w: OrderWallet, o: { freshAddress?: () => Promise<{ address: Address; index?: number } | Address> } = {}): OrderExecutor {
   return {
+    recordsHandover: !!w.recordsHandover,
     // every fill is a background spend (noPreempt): it never cancels the user's own prepared trades for a gas note
-    buy: async (token, pay, amount, x) => ({ hash: (await w.swap(pay, token, amount, { slippageBps: x.slippageBps, noPreempt: true, ...(x.floor ? { minOutPer: x.floor } : {}), ...(x.onMark ? { onMark: x.onMark } : {}) })).hash }),
+    buy: async (token, pay, amount, x) => ({ hash: (await w.swap(pay, token, amount, { slippageBps: x.slippageBps, noPreempt: true, ...onceOf(x), ...(x.floor ? { minOutPer: x.floor } : {}), ...(x.onMark ? { onMark: x.onMark } : {}) })).hash }),
     async sell(token, pay, how, x) {
-      if (how.amount !== undefined) return { hash: (await w.swap(token, pay, how.amount, { slippageBps: x.slippageBps, noPreempt: true, ...(x.floor ? { minOutPer: x.floor } : {}), ...(x.onMark ? { onMark: x.onMark } : {}) })).hash }
-      return { hash: (await w.sellFast(token, how.fractionBps ?? 10_000, { slippageBps: x.slippageBps, noPreempt: true, ...(x.onMark ? { onMark: x.onMark } : {}) })).hash }
+      if (how.amount !== undefined) return { hash: (await w.swap(token, pay, how.amount, { slippageBps: x.slippageBps, noPreempt: true, ...onceOf(x), ...(x.floor ? { minOutPer: x.floor } : {}), ...(x.onMark ? { onMark: x.onMark } : {}) })).hash }
+      return { hash: (await w.sellFast(token, how.fractionBps ?? 10_000, { slippageBps: x.slippageBps, noPreempt: true, ...onceOf(x), ...(x.onMark ? { onMark: x.onMark } : {}) })).hash }
     },
     async withdraw(token, amount, to, x) {
       let dest: Address | undefined
       let freshIndex: number | undefined
-      if (to === 'fresh') {
+      const earlier = x.conflictWith?.find((r) => r.to)
+      if (to === 'fresh' && earlier) {
+        // an earlier try of this part may still land: the same address, so the fill names the right one either way
+        dest = earlier.to
+        freshIndex = earlier.freshIndex
+      } else if (to === 'fresh') {
         const f = o.freshAddress ? await o.freshAddress() : w.freshAddress ? await w.freshAddress() : undefined
         if (typeof f === 'string') dest = f
         else if (f) {
@@ -1260,7 +1507,9 @@ export function walletExecutor(w: OrderWallet, o: { freshAddress?: () => Promise
           freshIndex = f.index
         }
       } else dest = to
-      const r = await w.unshieldTimed(token, amount, dest, x.gasDrop, { noPreempt: true, ...(x.onMark ? { onMark: x.onMark } : {}) })
+      const note = x.beforeRelay
+      const beforeRelay = note && ((a: RelayedPart) => note({ ...a, ...(to === 'fresh' && dest ? { to: dest } : {}), ...(freshIndex !== undefined ? { freshIndex } : {}) }))
+      const r = await w.unshieldTimed(token, amount, dest, x.gasDrop, { noPreempt: true, ...onceOf({ ...x, beforeRelay }), ...(x.onMark ? { onMark: x.onMark } : {}) })
       return { hash: r.hash, ...(dest ? { to: dest } : {}), ...(freshIndex !== undefined ? { freshIndex } : {}) }
     },
     async balance(token) {

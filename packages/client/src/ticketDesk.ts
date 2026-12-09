@@ -90,6 +90,10 @@ export interface TicketClickOptions {
    * it is not used (final mainnet run 2026-12-02: a site "sell all" through a ticket sold 1,300 of a 633,000 position)
    */
   position?: (string | bigint)[]
+  /** the least the order accepts, whatever the slippage (the number shown to the user) */
+  minOut?: bigint
+  /** buys: tickets proved with a higher relayer fee are not used */
+  maxFee?: bigint
 }
 
 /** what the desk needs from its wallet (closures over the wallet's internals) */
@@ -109,7 +113,7 @@ export interface TicketDeskHost {
   tree?(leaves: bigint[]): MerkleTree
   fee(token: Address, kind: VaultKind): Promise<bigint>
   /** submit, wait for inclusion, mark the inputs spent and insert the new leaves (throws unless it succeeded) */
-  relaySubmit(submit: () => Promise<SubmitAnswer>, commitments: bigint[], nullifiers: Hex[], op?: OpLike): Promise<Hex>
+  relaySubmit(submit: () => Promise<SubmitAnswer>, commitments: bigint[], nullifiers: Hex[], op?: OpLike, proof?: { nullifiers: Hex[]; commitments: Hex[]; order?: Hex }): Promise<Hex>
   /**
    * private self-transfer of `note` into [first, rest] (fee from a gas note or from the rest). It may return the
    * commitment of the `first` output: the desk then keeps that note reserved for its future ticket (see reserved()).
@@ -548,7 +552,7 @@ export class TicketDesk {
     await this.load()
     const v = await this.view(2_000)
     const now = Date.now()
-    const t = selectTicket(this.tickets.filter((x) => (x.holdUntil ?? 0) <= now), { kind: 'buy', amount: size }, v, this.policy())
+    const t = selectTicket(this.tickets.filter((x) => (x.holdUntil ?? 0) <= now && (o.maxFee === undefined || x.extData.fee + x.extData.gasFee <= o.maxFee)), { kind: 'buy', amount: size }, v, this.policy())
     if (!t) return null
     o.op?.mark('ticket-selected')
     return this.execute(t, getAddress(tokenOut), o)
@@ -592,15 +596,18 @@ export class TicketDesk {
     if (!route) throw new Error('no route for this pair')
     if (!t.nonce) throw new Error('legacy ticket: not executed (re-proved with a random nonce)')
     const k = ticketKeysOf(this.h.keys, t)
-    const minOut = minOutFromQuote(route.amountOut, slip)
+    const own = minOutFromQuote(route.amountOut, slip)
+    if (o.minOut !== undefined && route.amountOut < o.minOut) throw Object.assign(new Error('slippage: the price is below the minimum shown'), { code: 'BEYOND_LEVEL' })
+    const minOut = o.minOut !== undefined && o.minOut > own ? o.minOut : own
     const nowSec = Math.floor(Date.now() / 1000)
     // calldata the book pre-built for exactly this route / minOut, with at least 30 s of router deadline left
-    const pre = entry ? this.h.quotes!.prebuilt(entry, route, minOut, slip, 30) : undefined
+    const pre = entry ? this.h.quotes!.prebuilt(entry, route, own, slip, 30) : undefined
     const exec = pre?.exec ?? (await this.h.execution(route, minOut, adapter, BigInt(nowSec + 120), slip))
     o.op?.mark('exec-ready')
     const order = buildTicketOrder({ ticket: t.id, exec, tokenOut, minOut, encryptedOutput: ticketOutputCiphertext(this.h.keys, k, tokenOut), nowSec })
     const signature = await signTicketOrder(k.orderKey, ticketDomain(this.h.chainId, adapter), order)
     o.op?.mark('signed')
+    if (o.op) o.op.quotedOut = route.amountOut
     // one order per ticket at a time: until this order's deadline has passed, the ticket is not offered again
     t.status = 'submitted'
     t.holdUntil = Number(order.deadline) * 1000 + 2_000
@@ -609,14 +616,17 @@ export class TicketDesk {
       const r = this.h.relayer as Partial<RelayerClient> & Pick<RelayerClient, 'submitTicket'>
       const hash = await this.h.relaySubmit(
         // streamed: the relayer answers once sent and again at inclusion on the same connection (older: plain JSON)
-        () => (r.submitTicketStream ? r.submitTicketStream(t.args, t.extData, order, signature) : r.submitTicket(t.args, t.extData, order, signature)),
+        () => (r.submitTicketStream ? r.submitTicketStream(t.args, t.extData, order, signature, ...(o.op?.answerMs ? [{ timeoutMs: o.op.answerMs }] : [])) : r.submitTicket(t.args, t.extData, order, signature)),
         t.inputCommitments.map((c) => BigInt(c)),
         t.inputNullifiers,
         o.op,
+        // every order of a ticket has the same proof: its output tells which of them was executed
+        { nullifiers: [...t.args.inputNullifiers], commitments: [...t.args.outputCommitments], order: keccak256(order.encryptedOutput) },
       )
       t.status = 'used'
       delete t.coolingUntil
-      await this.save()
+      // it is done: a store that cannot be written does not turn it into a failure
+      await this.save().catch(() => {})
       return { hash, ticket: t.id, route, amountIn: t.amount }
     } catch (e) {
       t.status = 'ready' // still valid on chain (a failed order reverts as a whole); held until the deadline passed
@@ -630,7 +640,7 @@ export class TicketDesk {
         t.holdUntil = Math.max(t.holdUntil ?? 0, t.coolingUntil)
         this.h.progress({ stage: 'ticket', action: 'cooling', detail: new Date(t.coolingUntil).toISOString() })
       }
-      await this.save()
+      await this.save().catch(() => {})
       throw e
     }
   }

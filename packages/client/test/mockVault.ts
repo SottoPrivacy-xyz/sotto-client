@@ -2,8 +2,8 @@
  * Test double of a vault deployment for SottoVaultWallet unit tests: a mocked public client (the wallet's OWN RPC),
  * a mocked indexer + relayer behind one fetch, a fake prover. No network, no chain.
  */
-import { getAddress, type Address, type Hex } from 'viem'
-import { SottoKeys, SottoVaultWallet, Note, assetOf, bucketUp, VAULT_GAS, pqKeyHash, pqBucketBits, pqBucketOf, hexToBytes, type VaultDeployment } from '../src'
+import { encodeAbiParameters, encodeEventTopics, getAddress, type Address, type Hex } from 'viem'
+import { SottoKeys, SottoVaultWallet, Note, assetOf, bucketUp, VAULT_GAS, pqKeyHash, pqBucketBits, pqBucketOf, hexToBytes, vaultAbi, type VaultDeployment } from '../src'
 
 export const seed = (s: string) => new TextEncoder().encode(s.padEnd(32, '_'))
 export const WHYPE = getAddress('0x000000000000000000000000000000000000e3e3')
@@ -17,6 +17,8 @@ export const RELAYER = getAddress('0x70997970C51812dc3A010C7d01b50e0d17dc79C8')
 export const EVIL = getAddress('0x000000000000000000000000000000000000dEaD')
 export const E18 = 10n ** 18n
 export const GWEI = 10n ** 9n
+/** the transaction (of another device) that spent MockEnv.spentNullifiers */
+export const OTHER_TX = ('0x' + 'ee'.repeat(32)) as Hex
 export const TX_HASH = ('0x' + 'ab'.repeat(32)) as Hex
 
 /** what the real relayer quotes: bucketUp(gas x gasPrice x 1.3) */
@@ -94,7 +96,7 @@ export function mockVault(o: {
       if (u.pathname.endsWith('/commitments')) return json({ commitments: env.rows.filter((r) => r.index >= Number(u.searchParams.get('from'))), complete: false })
       if (u.pathname.endsWith('/nullifiers')) {
         const from = Number(u.searchParams.get('from') ?? 0)
-        const all = (env.spentNullifiers ?? []).map((nullifier, seq) => ({ seq, nullifier, block: 1 }))
+        const all = (env.spentNullifiers ?? []).map((nullifier, seq) => ({ seq, nullifier, block: 1, tx: OTHER_TX }))
         return json({ nullifiers: all.filter((n) => n.seq >= from), complete: false })
       }
       if (u.pathname === '/v1/tokens') return json({ tokens: [] })
@@ -163,6 +165,10 @@ export function mockVault(o: {
       }
     },
     getTransactionReceipt: async ({ hash }: { hash: Hex }) => {
+      if (hash === OTHER_TX) {
+        const topics = encodeEventTopics({ abi: vaultAbi, eventName: 'NewNullifier' } as any)
+        return { transactionHash: hash, status: 'success', blockNumber: 1n, logs: (env.spentNullifiers ?? []).map((n) => ({ address: VAULT, topics, data: encodeAbiParameters([{ type: 'bytes32' }], [n as Hex]) })) }
+      }
       if (!env.receipt) throw new Error(`Transaction receipt with hash "${hash}" could not be found.`)
       return { transactionHash: hash, ...env.receipt }
     },

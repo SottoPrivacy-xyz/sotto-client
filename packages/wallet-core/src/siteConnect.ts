@@ -14,14 +14,16 @@
 import { EncryptedStore, type KVStore, type VaultProverLike } from '@sotto/client'
 import { createPublicClient, createWalletClient, defineChain, encodeFunctionData, erc20Abi, formatUnits, getAddress, http, isAddress, type Address, type Hex } from 'viem'
 import { nameStatus, registerName, setNamePqKey, type NameRegistries, type NameStatus } from './names'
+import { unwrapWhype, whypeOf } from './unwrapWhype'
 
 import { SottoConnect, type ConnectApprovalKind, type ConnectApprovalPayloads, type ConnectApprovalResults, type ConnectBackend, type ConnectGrants } from './connect'
 import type { Keyring } from './keyring'
 import type { NetworkConfig } from './networkTypes'
 import { OrderFormError, parseOrderForm, type DurationField, type OrderForm, type OrderFormKind } from './orderForm'
 import { denominationsFor, describeOrder, historyReconciler, OrderEngine, OrderError, ORDERS_RUN_NOTE, walletExecutor, walletPriceFeed, type Order, type OrderEvent, type OrderStatus, type OrderWallet } from './orders'
-import { PerpsService } from './perps'
+import { PerpsService, type PerpsJob } from './perps'
 import { HyperEvmBridge } from './hyperEvm'
+import { executePublicSwap, publicQuoteToWire, publicSwapChain, PublicSwapError, quotePublicSwap, type PublicSwapDeps } from './publicSwap'
 import { availability, VaultWalletAdapter, type PrivateEnv, type PrivateProgress } from './privateWallet'
 import type { ActOptions } from './speed'
 import type { DoneAction } from './actions'
@@ -46,7 +48,7 @@ export interface SiteConnectDeps {
   /**
    * cross-tab locks (`navigator.locks` in the wallet worker): every tab runs its own worker on the SAME IndexedDB
    * store, so orders take an exclusive lock per wallet for every pass and change, and only the tab that holds the
-   * run lock loops. Without it (tests, old browsers) one tab is assumed.
+   * run lock loops. Without it (tests, old browsers) one tab is assumed for orders, and perps refuse new fundings.
    */
   locks?: OrderLocks
   /** a finished Sotto Connect action (actions.ts; listeners in the worker only) */
@@ -62,25 +64,11 @@ export interface OrderLocks {
   request<T>(name: string, options: { mode?: 'exclusive' | 'shared'; signal?: AbortSignal }, cb: (lock: unknown) => Promise<T> | T): Promise<T>
 }
 
-/** gas of WHYPE.withdraw for the "needs HYPE for gas" message when it cannot be estimated (~35k + L1 data) */
-const UNWRAP_GAS_GUESS = 60_000n
-
 const chainOf = (n: NetworkConfig) =>
   defineChain({ id: n.chainId, name: n.name, nativeCurrency: n.currency, rpcUrls: { default: { http: [n.rpcUrl] } } })
 
-/** WETH9-style wrapped HYPE: withdraw(wad) burns WHYPE and pays the same amount of native HYPE to the caller */
-const whypeWithdrawAbi = [
-  { type: 'function', name: 'withdraw', stateMutability: 'nonpayable', inputs: [{ name: 'wad', type: 'uint256' }], outputs: [] },
-] as const
-
-/** a refusal of unwrapWhype() the page shows as it is (`data.reason`) */
-export class UnwrapError extends Error {
-  readonly code = -32602
-  constructor(message: string, readonly data: { reason: 'NO_GAS' | 'AMOUNT' | 'NO_WHYPE'; needWei?: string }) {
-    super(message)
-    this.name = 'UnwrapError'
-  }
-}
+/** a refusal of unwrapWhype() the page shows as it is (`data.reason`); the unwrap itself lives in unwrapWhype.ts */
+export { UnwrapError } from './unwrapWhype'
 
 const bridgeAbi = [
   { type: 'function', name: 'forwarded', stateMutability: 'view', inputs: [{ name: 'f', type: 'address' }], outputs: [{ type: 'bool' }] },
@@ -227,7 +215,7 @@ export class SiteConnect {
         deployment: n.private?.deployment,
         vault: priv.ok
           ? {
-              spendToAdapter: (t, a, ad, data) => this.privateWallet().spendToAdapter(t, a, ad, data),
+              spendToAdapter: (t, a, ad, data, o) => this.privateWallet().spendToAdapter(t, a, ad, data, o),
               fee: (t, kind) => this.privateWallet().fee(t, kind),
               unshield: (t, a, to, g) => this.privateWallet().unshield(t, a, to, g),
             }
@@ -247,6 +235,7 @@ export class SiteConnect {
             return hash
           },
         },
+        exclusive: !!this.d.locks, // the service takes its own Web Locks; without them it funds nothing
         onUpdate: () => this.connect.perpsChanged(),
       })
       this.perpsByWallet.set(k, s)
@@ -293,6 +282,52 @@ export class SiteConnect {
   }
 
   // ---------------------------------------------------------------- account actions (not in Sotto Connect)
+
+  /**
+   * Find the selected wallet's one-time Hyperliquid accounts again from its seed ("Find my accounts"): the ones this
+   * browser has no record of, and the ones of ended sessions that still hold funds. Moves nothing. `returning`: accounts whose
+   * USDC is on its way back.
+   */
+  async perpsRecover(): Promise<{ found: { address: Address; open: boolean }[]; returning: number }> {
+    const r = await this.perps().recover()
+    this.connect.perpsChanged()
+    return { found: [...r.added.map((a) => ({ address: a.address, open: a.state === 'open' })), ...r.reopened.map((a) => ({ address: a.address, open: true }))], returning: r.returning.length }
+  }
+
+  /**
+   * What the perps panel needs besides `sotto_perpsState`: the other open accounts (`worth`: what they held when they were last read), and what becomes of the returns that are not
+   * through ('auto': tried again by itself, 'retry': the user can retry it, 'replaced': a later try took over)
+   */
+  async perpsMore(): Promise<{ others: { index: number; address: Address; worth?: { usd: number; at: number } }[]; returns: Record<string, 'auto' | 'retry' | 'replaced'> }> {
+    const st = await this.perps().status()
+    const returns: Record<string, 'auto' | 'retry' | 'replaced'> = {}
+    for (const j of st.jobs) {
+      if (j.kind !== 'return') continue
+      if (j.auto) returns[j.id] = 'auto'
+      else if (j.actions.includes('retry')) returns[j.id] = 'retry'
+      else if (j.supersededBy && (j.stage === 'retry' || j.stage === 'stuck')) returns[j.id] = 'replaced'
+    }
+    return { others: st.others.filter((a) => a.state === 'open').map(({ index, address, worth }) => ({ index, address, ...(worth ? { worth } : {}) })), returns }
+  }
+
+  /** send a return that did not go through again (Hyperliquid is asked first whether it did) */
+  async perpsRetry(id: string): Promise<{ status: string }> {
+    const j = (await this.perps().jobAction(id, 'retry')) as PerpsJob
+    this.connect.perpsChanged()
+    return { status: j.stage }
+  }
+
+  /** call off a return that was not sent yet and would be tried again by itself: the USDC stays on its account */
+  async perpsCancelReturn(id: string): Promise<void> {
+    await this.perps().cancelRetry(id)
+    this.connect.perpsChanged()
+  }
+
+  /** show and trade on another open one-time account */
+  async perpsSelect(index: number): Promise<void> {
+    await this.perps().select(index)
+    this.connect.perpsChanged()
+  }
 
   /** public → private from the selected wallet's public account (the deposit is public) */
   shield(token: Address, amount: bigint) {
@@ -381,60 +416,63 @@ export class SiteConnect {
     return [{ token: 'native', symbol: n.currency.symbol, decimals: n.currency.decimals, balance: native }, ...tokens]
   }
 
-  /** WHYPE of the network: the deployment's, else the listed token named WHYPE */
-  private whype(): Address | null {
-    const n = this.d.network
-    const dep = n.private?.deployment?.WHYPE
-    if (typeof dep === 'string' && isAddress(dep)) return getAddress(dep)
-    const t = n.tokens.find((x) => x.symbol === 'WHYPE')
-    return t ? getAddress(t.address) : null
-  }
-
   /**
    * WHYPE on the selected wallet's public account -> the same amount of native HYPE: `WHYPE.withdraw(amount)` sent from
    * that account (signed here, like shield). Withdrawals from the vault pay out WHYPE, and wallets such as MetaMask
    * show only native HYPE. The account pays the gas in native HYPE: with too little of it this refuses
-   * (UnwrapError NO_GAS, with the amount needed) before anything is signed. On Nitro the gas also pays the L1 data
-   * cost, so the limit is the estimate (made with the fee the transaction carries) + 25%.
+   * (UnwrapError NO_GAS, with the amount needed) before anything is signed. Shared with the extension: unwrapWhype.ts.
    */
   async unwrapWhype(amount: bigint): Promise<Hex> {
-    const n = this.d.network
-    const whype = this.whype()
-    if (!whype) throw new UnwrapError(`No WHYPE on ${n.name}`, { reason: 'NO_WHYPE' })
-    if (amount <= 0n) throw new UnwrapError('Enter an amount above 0.', { reason: 'AMOUNT' })
+    const ring = this.ring()
+    return unwrapWhype(this.client, this.d.network, ring.signer(ring.selected.address), amount)
+  }
+
+  // ---------------------------------------------------------------- public swaps (publicSwap.ts)
+
+  /** the shared public-swap code over this wallet's network: KyberSwap through the keeper's quote proxy, this RPC */
+  private publicSwapDeps(): PublicSwapDeps {
+    const whype = whypeOf(this.d.network)
+    if (!whype) throw new PublicSwapError(`No WHYPE on ${this.d.network.name}`, { reason: 'UNAVAILABLE' })
+    return {
+      chain: publicSwapChain(this.client),
+      whype,
+      quoteProxyUrl: this.d.network.perps?.keeperUrl,
+      ...(this.d.fetch ? { fetch: this.d.fetch } : {}),
+      ...(this.d.now ? { now: this.d.now } : {}),
+    }
+  }
+
+  /** the selected public account's balance of one token ('native' = HYPE), for a public swap's "From" line */
+  async publicBalanceOf(token: Address | 'native'): Promise<bigint> {
+    const holder = this.ring().selected.address as Address
+    const c = publicSwapChain(this.client)
+    return token === 'native' ? c.nativeBalance(holder) : c.tokenBalance(getAddress(token), holder)
+  }
+
+  /**
+   * A swap from the selected wallet's PUBLIC account (not the private balance): what it gives, its minimum, whether an
+   * approval goes first, the balances and the gas it needs. Nothing is signed. Public on chain like any swap of an
+   * address. `tokenIn` / `tokenOut`: a token address or 'native' (HYPE).
+   */
+  async publicSwapQuote(p: { tokenIn: Address | 'native'; tokenOut: Address | 'native'; amountIn: bigint; slippageBps?: number }) {
+    return publicQuoteToWire(await quotePublicSwap(this.publicSwapDeps(), { ...p, account: this.ring().selected.address as Address }))
+  }
+
+  /**
+   * Run it from the selected public account (signed here, like unwrapWhype): a fresh quote that must still reach
+   * `minOut` (the minimum the page showed), the exact-amount approval if the allowance is short, then the swap.
+   * Refuses (PublicSwapError, `data.reason`) before signing when the balance or the HYPE for gas is short.
+   */
+  async publicSwap(p: { tokenIn: Address | 'native'; tokenOut: Address | 'native'; amountIn: bigint; minOut?: bigint; slippageBps?: number }) {
     const ring = this.ring()
     const from = ring.signer(ring.selected.address)
-    const [held, native, gasPrice] = await Promise.all([
-      this.client.readContract({ address: whype, abi: erc20Abi, functionName: 'balanceOf', args: [from.address] }),
-      this.client.getBalance({ address: from.address }),
-      this.client.getGasPrice(),
-    ])
-    if (amount > held) throw new UnwrapError(`More than the ${formatUnits(held, 18)} WHYPE this public address holds.`, { reason: 'AMOUNT' })
-    // the same headroom over the base fee as the relayer (2x eth_gasPrice), no priority fee (Nitro)
-    const maxFeePerGas = gasPrice * 2n
-    const noGas = (need: bigint) =>
-      new UnwrapError(
-        `Unwrapping needs a little HYPE for gas on this public address (about ${formatUnits(need, 18)} HYPE, it has ${formatUnits(native, 18)}). Send some HYPE to it first.`,
-        { reason: 'NO_GAS', needWei: need.toString() },
-      )
-    // a rough need before the estimate (an account without HYPE cannot even be estimated on Nitro)
-    if (native === 0n) throw noGas(UNWRAP_GAS_GUESS * maxFeePerGas)
-    const data = encodeFunctionData({ abi: whypeWithdrawAbi, functionName: 'withdraw', args: [amount] })
-    let est: bigint
-    try {
-      est = await this.client.estimateGas({ account: from.address, to: whype, data, maxFeePerGas, maxPriorityFeePerGas: 0n })
-    } catch (e) {
-      if (/insufficient funds/i.test(String((e as { details?: string })?.details ?? (e as Error)?.message ?? e))) throw noGas(UNWRAP_GAS_GUESS * maxFeePerGas)
-      throw e
-    }
-    const gas = est + est / 4n
-    if (native < gas * maxFeePerGas) throw noGas(gas * maxFeePerGas)
-    const chain = chainOf(n)
-    const wallet = createWalletClient({ account: from, chain, transport: http(n.rpcUrl) })
-    const hash = await wallet.sendTransaction({ account: from, chain, to: whype, data, gas, maxFeePerGas, maxPriorityFeePerGas: 0n })
-    const r = await this.client.waitForTransactionReceipt({ hash, pollingInterval: 500 })
-    if (r.status !== 'success') throw new Error('The unwrap reverted: nothing was unwrapped.')
-    return hash
+    const chain = chainOf(this.d.network)
+    const wallet = createWalletClient({ account: from, chain, transport: http(this.d.network.rpcUrl) })
+    const r = await executePublicSwap(
+      { ...this.publicSwapDeps(), send: (tx) => wallet.sendTransaction({ account: from, chain, ...tx }) },
+      { ...p, account: from.address },
+    )
+    return { hash: r.hash, ...(r.approveHash ? { approveHash: r.approveHash } : {}), amountIn: r.amountIn.toString(), amountOut: r.amountOut.toString(), minOut: r.minOut.toString() }
   }
 
   // ---------------------------------------------------------------- @names (names.ts)
@@ -525,6 +563,7 @@ export class SiteConnect {
           unshieldTimed: (t, amount, to, g, x) => wallet().unshieldTimed(t, amount, to, g, x),
           balances: () => wallet().balances(),
           freshAddress: () => wallet().freshAddress(),
+          recordsHandover: true,
         }
         return new OrderEngine({
           store: new EncryptedStore(d.store, keys),
@@ -532,6 +571,8 @@ export class SiteConnect {
           feed: walletPriceFeed(w, { decimals }),
           executor: walletExecutor(w),
           reconcile: historyReconciler(() => wallet().core.localHistory()),
+          // no `changes` lock here: a tab with an earlier site version holds only this one, for its whole pass, and then writes
+          // back its own list. A change saved under another lock meanwhile (a cancel, a new stop-loss) would be lost
           ...(d.locks ? { exclusive: <T>(fn: () => Promise<T>) => d.locks!.request(`sotto-orders-${scope.key}`, { mode: 'exclusive' }, fn) } : {}),
           defaultPayToken: scope.payToken,
           denominations: denominationsFor(d.network.private?.deployment),

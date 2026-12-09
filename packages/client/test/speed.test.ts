@@ -158,7 +158,7 @@ test('timeline: an older relayer (plain JSON) still yields the full timeline via
   assert.equal(r.relayer, undefined)
   assert.ok(env.requests.some((q) => q.includes('/v1/status/')))
   const rev = mockVault({ notes: [{ amount: E18, token: WHYPE }], env: { fees: transferFees(), stream: 'reverted' } })
-  await assert.rejects(rev.w.sendTimed(WHYPE, bob.address, E17), /reverted/)
+  await assert.rejects(rev.w.sendTimed(WHYPE, bob.address, E17), (e: any) => e.code === 'OUTCOME_UNKNOWN' && e.refused && /reverted/.test(e.cause.message))
 })
 
 // ------------------------------------------------------------------ quote book
@@ -378,6 +378,19 @@ test('ticket desk: a buy with a fresh book entry neither quotes nor builds calld
   assert.deepEqual(marks(op.timeline), ['ticket-selected', 'quote-ready', 'exec-ready', 'signed'])
 })
 
+test('ticket desk: the order takes over the minimum shown to the user, still without a build at the click; a fee above the shown one skips the ticket', async () => {
+  const { d, click, orders } = await deskWithBook([ticket(0)])
+  await d.watchToken(MEME)
+  await assert.rejects(d.buy(MEME, E17, { minOut: 1001n }), (e: any) => e.code === 'BEYOND_LEVEL')
+  assert.equal((await d.buy(MEME, E17, { minOut: 985n, maxFee: 0n }))!.hash, HASH)
+  assert.equal(orders.length, 1)
+  assert.equal(orders[0].minOut, 985n)
+  assert.deepEqual(click, { routes: 0, exec: 0 })
+  const dear = await deskWithBook([ticket(0, { extData: { extAmount: 0n, fee: 7n, gasFee: 0n } as any })])
+  assert.equal(await dear.d.buy(MEME, E17, { maxFee: 6n }), null)
+  assert.ok(await dear.d.buy(MEME, E17, { maxFee: 7n }))
+})
+
 test('ticket desk: a stale book entry or a ticket that failed before re-quotes at the click', async () => {
   const { d, click } = await deskWithBook([ticket(0)])
   await d.watchToken(MEME)
@@ -479,8 +492,9 @@ test('prepared send: proved ahead, the submit only relays (full timeline, reprov
   assert.equal(env.proofs, 1)
   assert.equal(env.submitted.length, 0, 'nothing sent before the click')
   assert.equal(await w.balance(USDC), 110_000_000n, 'reserved notes still count in the balance')
-  // another spend meanwhile uses other notes (main note and gas note)
-  await w.send(USDC, bob.address, 10_000_000n)
+  // another spend meanwhile uses other notes (main note and gas note). Not the same one: this RPC has no receipts, so the
+  // prepared one would have to exclude it
+  await w.send(USDC, bob.address, 11_000_000n)
   assert.equal(env.proofs, 2)
   const r = await p.submit()
   assert.equal(r.reproved, false)
@@ -528,13 +542,13 @@ test('prepared send: a relayer rejection before the send re-proves; a failure af
   const b = mockVault({ notes: [{ amount: E18, token: WHYPE }], env: { fees: transferFees(), stream: 'reverted' } })
   const q = b.w.prepareSend(WHYPE, bob.address, E17)
   await q.ready
-  await assert.rejects(q.submit(), /reverted/)
+  await assert.rejects(q.submit(), (e: any) => e.code === 'OUTCOME_UNKNOWN' && /reverted/.test(e.cause.message))
   assert.equal(b.env.proofs, 1)
   assert.equal(b.env.submitted.length, 1)
   // NOTES_COOLDOWN is never retried either
   const c = mockVault({ notes: [{ amount: E18, token: WHYPE }], env: { fees: transferFees(), submitErrorOnce: { status: 409, body: { error: 'x', code: 'NOTES_COOLDOWN', retryAfter: Math.floor(Date.now() / 1000) + 900 } } } })
   const s = c.w.prepareSend(WHYPE, bob.address, E17)
-  await assert.rejects(s.submit(), (e) => isRelayerCooldown(e))
+  await assert.rejects(s.submit(), (e: any) => e.code === 'OUTCOME_UNKNOWN' && isRelayerCooldown(e.cause))
   assert.equal(c.env.proofs, 1)
 })
 

@@ -7,10 +7,11 @@
  */
 import {
   SottoVaultWallet, quoteRpcUrl, quoteTransport, type VaultArtifacts, type VaultDeployment, type VaultProgress, type SottoKeys, type KVStore, type PrivacyWarning,
-  type Prepared, type PreparedKind, type PreparedState,
+  type Prepared, type PreparedKind, type PreparedState, type RelayOptions, type SendOptions,
 } from '@sotto/client'
 import { createPublicClient, createWalletClient, defineChain, http, type Address, type Hex, type LocalAccount } from 'viem'
 import type { NetworkConfig } from './networkTypes'
+import { encodeAddress, encodePaymentLink, roundExitAmount, type ExactSwapOptions, type SpendFingerprints, type SwapLimit } from '@sotto/client'
 import { wireMark, wireTiming, type ActOptions, type ActionMark, type ActionTiming, type TradePath } from './speed'
 
 export interface PrivateBalance {
@@ -57,14 +58,16 @@ export interface PrivateWallet {
    * private -> a registered hub adapter with proof-bound instructions (perps funding: the perps ElysiumBridge funds a
    * one-time Out forwarder in the same transaction, see client perpsFunding.ts). Relayed as kind `swap`.
    */
-  spendToAdapter(token: Address, amount: bigint, adapter: Address, adapterData: Hex, o?: { allowVisibleFee?: boolean }): Promise<Hex>
+  spendToAdapter(token: Address, amount: bigint, adapter: Address, adapterData: Hex, o?: { allowVisibleFee?: boolean; repeatOf?: string; since?: number }): Promise<Hex>
   /** how a `kind` spend of `token` would pay the relayer now: a private WHYPE gas note (hidden) or the token (visible) */
   feePreview(token: Address, kind: 'transfer' | 'withdraw' | 'withdraw_gas' | 'swap'): Promise<{ via: 'gas-note' | 'token'; fee: bigint; feeToken: Address }>
   /**
    * expected output of a private trade (after the 0.3% swap fee), best route first; 0 = no route. `amountIn` is what
-   * the trade will really spend: the public amount, rounded under the privacy policy (privacy audit #3)
+   * the trade will really spend: the public amount, rounded under the privacy policy (privacy audit #3). With
+   * `slippageBps`, the numbers of a swap to show: what leaves the balance at most (`spent`), the least that comes back
+   * (`minOut`), and the `limit` that swap() / submitPrepared() keep to
    */
-  quote(tokenIn: Address, tokenOut: Address, amountIn: bigint, o?: { shared?: boolean }): Promise<{ amountOut: bigint; route: string; amountIn: bigint }>
+  quote(tokenIn: Address, tokenOut: Address, amountIn: bigint, o?: { shared?: boolean; slippageBps?: number }): Promise<SwapQuote>
   /**
    * what a public exit (withdrawal / swap input) of `amount` really uses (rounded under the privacy policy) and its
    * privacy warnings (exact public amount, rounding leftover only; a withdrawal also the deposit checks, with
@@ -87,8 +90,9 @@ export interface PrivateWallet {
   /**
    * `minOutPer`: a floor of the output (amountIn * out / per), e.g. an order's limit; the proof never accepts less.
    * With a floor, WHYPE buys skip the ticket / prepared paths (their minimum comes from their own quote).
+   * `limit`: the numbers a quote of `amountIn` showed; every path keeps to them
    */
-  swap(tokenIn: Address, tokenOut: Address, amountIn: bigint, o?: { slippageBps?: number; minOutPer?: { out: bigint; per: bigint }; noPreempt?: boolean } & ActOptions): Promise<{ hash: Hex; viaTicket: boolean; path?: TradePath } & ActionTiming>
+  swap(tokenIn: Address, tokenOut: Address, amountIn: bigint, o?: { slippageBps?: number; limit?: SwapLimit; minOutPer?: { out: bigint; per: bigint }; noPreempt?: boolean } & ActOptions): Promise<{ hash: Hex; viaTicket: boolean; path?: TradePath } & ActionTiming>
   /** a new fresh one-time address of this wallet and its index (the index recovers its key from the seed) */
   freshAddress(): Promise<{ address: Address; index: number }>
   /** keep the ticket click path free of network reads while a trade screen is open */
@@ -126,11 +130,22 @@ export interface PrivateWallet {
   preparedInfo(id: string): PreparedInfo | undefined
   /** resolves with the info once the proof is ready; rejects when preparing failed or it was cancelled */
   preparedReady(id: string): Promise<PreparedInfo>
-  /** relay a prepared transaction (re-proved transparently when it became invalid: `reproved`) */
-  submitPrepared(id: string, o?: ActOptions & { kinds?: PreparedKind[] }): Promise<PreparedResult>
+  /** its numbers as soon as its quote is there (the proof may still run); one made again meanwhile keeps its minimum */
+  preparedQuoted(id: string): Promise<PreparedInfo | undefined>
+  /** relay a prepared transaction (re-proved transparently when it became invalid: `reproved`); swaps keep to `limit` */
+  submitPrepared(id: string, o?: ActOptions & { kinds?: PreparedKind[]; limit?: SwapLimit }): Promise<PreparedResult>
   cancelPrepared(id: string): boolean
   /** every action mark (any action), e.g. for a speed log; returns the unsubscribe function */
   onMark(fn: (m: ActionMark) => void): () => void
+}
+
+export interface SwapQuote {
+  amountOut: bigint
+  route: string
+  amountIn: bigint
+  spent?: bigint
+  minOut?: bigint
+  limit?: SwapLimit
 }
 
 /** a fast trade's result: how it ran (`path`) and why it retried (`retryReason`, in the timing) */
@@ -174,6 +189,9 @@ export interface PreparedInfo {
   route?: string
   /** swaps: unix ms of the quote behind the prepared route */
   quotedAt?: number
+  /** swaps: what leaves the balance at most, a fee paid in the token included, and the limits of showing these numbers */
+  spent?: bigint
+  limit?: SwapLimit
   expiresAt: number
   tokenIn: Address
   tokenOut?: Address
@@ -208,6 +226,10 @@ export interface PrivateEnv {
    * A settings toggle can route everything through it; default: the platform fetch.
    */
   fetch?: typeof fetch
+  /** longest time of one indexer / relayer read (client `transport.timeoutMs`); unset = no limit of our own */
+  requestTimeoutMs?: number
+  /** stop waiting for a submission the relayer has not called sent after this time (client `transport.answerMs`); unset = no limit */
+  answerMs?: number
   /**
    * read-only JSON-RPC for route quoting (bridge-keeper POST /v1/swap/rpc): the user's IP never reaches the public RPC
    * next to the pair and amount of a coming swap. Default: quoteRpcUrl(quoteProxyUrl) when quoteProxyUrl is set; '' =
@@ -242,6 +264,8 @@ export function quoteRpcOf(env: Pick<PrivateEnv, 'quoteRpcUrl' | 'quoteProxyUrl'
 type PreparedEntry = {
   p: Prepared<any>
   info: Pick<PreparedInfo, 'tokenIn' | 'tokenOut' | 'slippageBps'>
+  /** swaps: the form it was made for */
+  form?: string
   /** make the same transaction again (fresh notes, root, quote): the id the caller holds stays the same */
   remake?: () => Prepared<any>
   remadeAt?: number
@@ -249,17 +273,39 @@ type PreparedEntry = {
   remadeBecause?: string
 }
 
+/** a display quote waits this long for the first sync of the private balance */
+const FIRST_SYNC_MS = 2_000
+/** preparedQuoted waits this long for the quote behind a proof */
+const PREPARED_QUOTE_WAIT_MS = 5_000
+/** a shown minimum is taken over by a proof made within this time */
+const SHOWN_MS = 2 * 60_000
+/** one swap form: the pair, the typed amount and the slippage */
+const formOf = (tokenIn: Address, tokenOut: Address, amount: bigint, slippageBps: number) => `${tokenIn}:${tokenOut}:${amount}:${slippageBps}`.toLowerCase()
+
 /** a prepared transaction is made again at most this often when it keeps going stale */
 export const PREPARED_REMAKE_MIN_MS = 10_000
 
+/** the exactly-once options of a call (never from a page: they stay inside this process) */
+const relayOf = (o?: RelayOptions): RelayOptions => ({
+  ...(o?.beforeRelay ? { beforeRelay: o.beforeRelay } : {}), ...(o?.mayRelay ? { mayRelay: o.mayRelay } : {}), ...(o?.conflictWith?.length ? { conflictWith: o.conflictWith } : {}), ...(o?.answerMs ? { answerMs: o.answerMs } : {}),
+  ...(o?.since !== undefined ? { since: o.since } : {}),
+})
+
 export class VaultWalletAdapter implements PrivateWallet {
+  /** every action awaits `beforeRelay` before each hand-over (orders.ts) */
+  readonly recordsHandover = true
   private readonly w: SottoVaultWallet
   /** set synchronously around an client call: the action's first mark (`click`) names its op id */
   private capture?: (op: string) => void
   private readonly opListeners = new Map<string, (m: ActionMark) => void>()
+  private readonly opRelays = new Map<string, NonNullable<ActOptions['onRelay']>>()
+  /** asked right before anything (also a merge or a ticket) is handed to the relayer; throwing calls it off */
+  relayGate?: () => void
   private readonly opHash = new Map<string, string>()
   private readonly markListeners = new Set<(m: ActionMark) => void>()
   private readonly preparedById = new Map<string, PreparedEntry>()
+  /** the minimum last shown per swap form */
+  private readonly shownMin = new Map<string, { amountIn: bigint; minOut: bigint; at: number }>()
 
   constructor(private readonly env: PrivateEnv, keys: SottoKeys, readonly address: string, onProgress?: (p: PrivateProgress) => void) {
     const a = availability(env)
@@ -282,9 +328,15 @@ export class VaultWalletAdapter implements PrivateWallet {
       // route quoting reads through the keeper's read-only proxy (privacy: not from this IP to the public RPC);
       // identical reads made at the same moment (several quote entries in one tick) share one call (client quoteCache.ts)
       ...(qrpc ? { quoteClient: createPublicClient({ chain, transport: quoteTransport(http(qrpc, { batch: true, ...(env.fetch ? { fetchFn: env.fetch } : {}) })) }) as any } : {}),
-      ...(env.fetch ? { transport: { fetch: env.fetch } } : {}),
+      ...(env.fetch || env.requestTimeoutMs || env.answerMs ? { transport: { ...(env.fetch ? { fetch: env.fetch } : {}), ...(env.requestTimeoutMs ? { timeoutMs: env.requestTimeoutMs } : {}), ...(env.answerMs ? { answerMs: env.answerMs } : {}) } } : {}),
       ...(env.freshLock ? { freshLock: env.freshLock } : {}),
     })
+    this.w.onRelay = (e) => {
+      this.relayGate?.()
+      try {
+        if (e.op) this.opRelays.get(e.op)?.({ nullifiers: [...e.nullifiers], ...(e.quotedOut !== undefined ? { quotedOut: e.quotedOut } : {}) })
+      } catch {}
+    }
   }
 
   /** the client library vault wallet underneath (fresh addresses, deposits, history): for the public client and tools */
@@ -352,6 +404,7 @@ export class VaultWalletAdapter implements PrivateWallet {
     this.capture = (id) => {
       op = id
       if (o?.onMark) this.opListeners.set(id, o.onMark)
+      if (o?.onRelay) this.opRelays.set(id, o.onRelay)
     }
     let p: Promise<R>
     try {
@@ -365,6 +418,7 @@ export class VaultWalletAdapter implements PrivateWallet {
     } finally {
       if (op) {
         this.opListeners.delete(op)
+        this.opRelays.delete(op)
         this.opHash.delete(op)
       }
     }
@@ -382,10 +436,36 @@ export class VaultWalletAdapter implements PrivateWallet {
     return this.w.stateKnown
   }
 
-  async quote(tokenIn: Address, tokenOut: Address, amountIn: bigint, o: { shared?: boolean } = {}) {
-    const used = this.w.exitAmount(tokenIn, amountIn) // the same pick the trade itself makes (remembered)
+  async quote(tokenIn: Address, tokenOut: Address, amountIn: bigint, o: { shared?: boolean; exact?: boolean; slippageBps?: number } = {}): Promise<SwapQuote> {
+    if (o.slippageBps !== undefined && !o.exact) return this.quoteShown(tokenIn, tokenOut, amountIn, o.slippageBps, !!o.shared)
+    const used = o.exact ? amountIn : this.w.exitAmount(tokenIn, amountIn) // the same pick the trade itself makes (remembered)
     const r = (await (o.shared ? this.w.quoteShared(tokenIn, tokenOut, used) : this.w.quoteSwap(tokenIn, tokenOut, used)))[0]
     return r ? { amountOut: r.amountOut, route: r.description, amountIn: used } : { amountOut: 0n, route: '', amountIn: used }
+  }
+
+  private async quoteShown(tokenIn: Address, tokenOut: Address, amount: bigint, slippageBps: number, shared: boolean): Promise<SwapQuote> {
+    const plan = await this.w.swapPlan(tokenIn, amount, shared ? { waitMs: FIRST_SYNC_MS } : {})
+    const { amountIn, spent, cap } = plan
+    const r = (await (shared ? this.w.quoteShared(tokenIn, tokenOut, amountIn) : this.w.quoteSwap(tokenIn, tokenOut, amountIn)))[0]
+    if (!r) return { amountOut: 0n, route: '', amountIn }
+    const least = (bps: number) => (r.amountOut * BigInt(10_000 - bps)) / 10_000n
+    let minOut = least(slippageBps)
+    // the click relays a proof made for this form: its minimum is the one to show. One further off than half the slippage
+    // is proved again anyway (a better quote arrived)
+    const form = formOf(tokenIn, tokenOut, amount, slippageBps)
+    const proofs: { amountIn: bigint; minOut?: bigint }[] = [...this.preparedById.values()].filter((e) => e.form === form && ['ready', 'preparing'].includes(e.p.state)).map((e) => e.p)
+    const quick = this.isWhype(tokenIn) ? this.w.quick.peek(tokenOut, 'buy', { amount, slippageBps }) : undefined
+    for (const p of quick ? [...proofs, quick] : proofs) {
+      if (p.amountIn === amountIn && p.minOut !== undefined && p.minOut < minOut && p.minOut >= least(Math.ceil(slippageBps * 1.5))) minOut = p.minOut
+    }
+    this.showMin(form, { amountIn, minOut })
+    return { amountOut: r.amountOut, route: r.description, amountIn, spent, minOut, limit: { amountIn, minOut, cap } }
+  }
+
+  private showMin(form: string, x: { amountIn: bigint; minOut: bigint }) {
+    const at = Date.now()
+    for (const [k, v] of this.shownMin) if (at - v.at > SHOWN_MS) this.shownMin.delete(k)
+    this.shownMin.set(form, { ...x, at })
   }
 
   prepareExternalDeposit(token: Address, amount: bigint, from?: Address) {
@@ -396,14 +476,14 @@ export class VaultWalletAdapter implements PrivateWallet {
     return this.w.exitPreview(token, amount, { kind, recipient })
   }
 
-  async buyFast(token: Address, amountWhype: bigint, o?: ActOptions): Promise<FastResult> {
-    const { r, timing } = await this.timed(o, () => this.w.buyFast(token, amountWhype))
+  async buyFast(token: Address, amountWhype: bigint, o?: ActOptions & RelayOptions): Promise<FastResult> {
+    const { r, timing } = await this.timed(o, () => this.w.buyFast(token, amountWhype, relayOf(o)))
     return { hash: r.hash, viaTicket: r.viaTicket, ...(r.path ? { path: r.path } : {}), ...(r.reproved ? { reproved: true } : {}), ...timing } as FastResult
   }
 
-  async sellFast(token: Address, fractionBps: number, o?: ActOptions & { slippageBps?: number; noPreempt?: boolean }): Promise<FastResult> {
+  async sellFast(token: Address, fractionBps: number, o?: ActOptions & RelayOptions & { slippageBps?: number; noPreempt?: boolean }): Promise<FastResult> {
     // the caller's slippage is passed on, so only a prepared sell made with exactly that slippage is used
-    const { r, timing } = await this.timed(o, () => this.w.sellFast(token, fractionBps, { ...(o?.slippageBps !== undefined ? { slippageBps: o.slippageBps } : {}), ...(o?.noPreempt ? { noPreempt: true } : {}) }))
+    const { r, timing } = await this.timed(o, () => this.w.sellFast(token, fractionBps, { ...relayOf(o), ...(o?.slippageBps !== undefined ? { slippageBps: o.slippageBps } : {}), ...(o?.noPreempt ? { noPreempt: true } : {}) }))
     return { hash: r.hash, viaTicket: r.viaTicket, ...(r.path ? { path: r.path } : {}), ...(r.reproved ? { reproved: true } : {}), ...timing } as FastResult
   }
 
@@ -435,8 +515,20 @@ export class VaultWalletAdapter implements PrivateWallet {
     return this.w.provisionTickets()
   }
 
-  async swap(tokenIn: Address, tokenOut: Address, amountIn: bigint, o: { slippageBps?: number; minOutPer?: { out: bigint; per: bigint }; noPreempt?: boolean } & ActOptions = {}) {
-    const slip = { ...(o.slippageBps !== undefined ? { slippageBps: o.slippageBps } : {}), ...(o.noPreempt ? { noPreempt: true } : {}) }
+  async swap(tokenIn: Address, tokenOut: Address, amountIn: bigint, o: { slippageBps?: number; limit?: SwapLimit; minOutPer?: { out: bigint; per: bigint }; noPreempt?: boolean } & ExactSwapOptions & ActOptions & RelayOptions = {}) {
+    const slip = { ...relayOf(o), ...(o.slippageBps !== undefined ? { slippageBps: o.slippageBps } : {}), ...(o.noPreempt ? { noPreempt: true } : {}) }
+    const { limit } = o
+    if (limit && o.minOutPer) throw new Error('limit and minOutPer are two minimums: pass one of them')
+    if (limit && !this.isWhype(tokenIn)) {
+      const { r, timing } = await this.timed(o, () => this.w.swap(tokenIn, tokenOut, limit.amountIn, { ...slip, typed: amountIn, exactIn: true, minOutPer: { out: limit.minOut, per: limit.amountIn }, cap: limit.cap }))
+      return { hash: r.hash, viaTicket: false, ...timing }
+    }
+    if (o.exactIn) {
+      // the amount, the floor and the fees of a confirm window: exactly these
+      const { slippageBps, minOutPer, exactIn, noVisibleFee, cap } = o
+      const { r, timing } = await this.timed(o, () => this.w.swap(tokenIn, tokenOut, amountIn, { ...relayOf(o), slippageBps, minOutPer, exactIn, noVisibleFee, cap }))
+      return { hash: r.hash, viaTicket: false, ...timing }
+    }
     if (o.minOutPer) {
       // a level to enforce: a plain private swap whose proof carries the floor (no ticket / prepared shortcut)
       const floor = { minOutPer: o.minOutPer }
@@ -445,7 +537,7 @@ export class VaultWalletAdapter implements PrivateWallet {
     }
     if (this.isWhype(tokenIn)) {
       // ticket when one of exactly this size is ready, else the prepared quick buy of this size
-      const { r, timing } = await this.timed(o, () => this.w.buyFast(tokenOut, amountIn, slip))
+      const { r, timing } = await this.timed(o, () => this.w.buyFast(tokenOut, amountIn, { ...slip, ...(limit ? { limit } : {}) }))
       return { hash: r.hash, viaTicket: r.viaTicket, ...(r.path ? { path: r.path } : {}), ...timing }
     }
     const { r, timing } = await this.timed(o, () => this.w.swap(tokenIn, tokenOut, amountIn, { includeFee: true, ...slip }))
@@ -495,19 +587,45 @@ export class VaultWalletAdapter implements PrivateWallet {
     if (this.w.tickets.available) this.w.tickets.unwatchToken(token)
   }
 
-  async sendTimed(token: Address, to: string, amount: bigint, o?: ActOptions) {
-    const { r, timing } = await this.timed(o, () => this.w.sendTimed(token, to, amount))
+  async sendTimed(token: Address, to: string, amount: bigint, o?: ActOptions & SendOptions) {
+    const send: SendOptions = {
+      ...relayOf(o), ...(o?.noVisibleFee ? { noVisibleFee: true } : {}), ...(o?.background ? { background: true } : {}),
+      ...(o?.cap ? { cap: o.cap } : {}),
+    }
+    const { r, timing } = await this.timed(o, () => this.w.sendTimed(token, to, amount, send))
     return { hash: r.hash, ...timing }
   }
 
-  async unshieldTimed(token: Address, amount: bigint, to: Address | undefined, gasDrop = false, o?: ActOptions & { noPreempt?: boolean }) {
-    const { r, timing } = await this.timed(o, () => this.w.withdrawTimed(token, amount, to, { gasDrop, ...(o?.noPreempt ? { noPreempt: true } : {}) }))
+  /**
+   * A private address, payment link or @name -> the one address it means NOW and a payment link (with the checked
+   * post-quantum key) that pays exactly that address: a window can show it and the send cannot end up elsewhere.
+   */
+  async resolveRecipient(to: string): Promise<{ address: string; link: string }> {
+    const a = await this.w.resolve(to)
+    return { address: encodeAddress(a), link: encodePaymentLink(a, { withKey: true }) }
+  }
+
+  /** the amount a public swap of at most `amount` uses: a fresh random pick, not the remembered one of exitAmount */
+  roundExit(amount: bigint): bigint {
+    return this.w.privacy.roundPublicExits ? roundExitAmount(amount) : amount
+  }
+
+  spendPreview(token: Address, kind: 'transfer' | 'swap', amount: bigint) {
+    return this.w.spendPreview(token, kind, amount)
+  }
+
+  spendOutcome(a: SpendFingerprints & { hash?: Hex }) {
+    return this.w.spendOutcome(a)
+  }
+
+  async unshieldTimed(token: Address, amount: bigint, to: Address | undefined, gasDrop = false, o?: ActOptions & RelayOptions & { noPreempt?: boolean }) {
+    const { r, timing } = await this.timed(o, () => this.w.withdrawTimed(token, amount, to, { gasDrop, ...relayOf(o), ...(o?.noPreempt ? { noPreempt: true } : {}) }))
     return { hash: r.hash, ...timing }
   }
 
   // ---------------------------------------------------------------- prepared transactions
 
-  private keepPrepared(p: Prepared<any>, info: PreparedEntry['info'], remake?: () => Prepared<any>): PreparedInfo {
+  private keepPrepared(p: Prepared<any>, info: PreparedEntry['info'], remake?: () => Prepared<any>, form?: string): PreparedInfo {
     // drop finished ones, then cap the number held (the oldest is cancelled: its notes are free again)
     for (const [id, e] of this.preparedById) {
       const st = e.p.state
@@ -518,7 +636,7 @@ export class VaultWalletAdapter implements PrivateWallet {
       e.p.cancel()
       this.preparedById.delete(id)
     }
-    this.preparedById.set(p.id, { p, info, ...(remake ? { remake } : {}) })
+    this.preparedById.set(p.id, { p, info, ...(remake ? { remake } : {}), ...(form ? { form } : {}) })
     return this.infoOf(p.id)!
   }
 
@@ -529,6 +647,7 @@ export class VaultWalletAdapter implements PrivateWallet {
     return {
       id, kind: p.kind, state: p.state, amountIn: p.amountIn, ...(p.amountOut !== undefined ? { amountOut: p.amountOut } : {}),
       ...(p.minOut !== undefined ? { minOut: p.minOut } : {}), ...(p.route !== undefined ? { route: p.route } : {}), ...(p.quotedAt !== undefined ? { quotedAt: p.quotedAt } : {}),
+      ...(p.plan && p.minOut !== undefined ? { spent: p.plan.spent, limit: { amountIn: p.amountIn, minOut: p.minOut, cap: p.plan.cap } } : {}),
       expiresAt: p.expiresAt, ...e.info,
     }
   }
@@ -543,11 +662,27 @@ export class VaultWalletAdapter implements PrivateWallet {
     return this.keepPrepared(make(), { tokenIn: token }, make)
   }
 
-  /** the same paths as swap(): a WHYPE buy pays its fee from the gas note, any other token takes it out of amountIn */
+  /** the numbers of quote({ slippageBps }) for the same form: the same plan, at least the minimum last shown */
   prepareSwap(tokenIn: Address, tokenOut: Address, amountIn: bigint, o: { slippageBps?: number } = {}) {
     const slip = o.slippageBps !== undefined ? { slippageBps: o.slippageBps } : {}
-    const make = () => this.w.prepareSwap(tokenIn, tokenOut, amountIn, this.isWhype(tokenIn) ? slip : { includeFee: true, ...slip })
-    return this.keepPrepared(make(), { tokenIn, tokenOut, slippageBps: o.slippageBps ?? 300 }, make)
+    const form = formOf(tokenIn, tokenOut, amountIn, o.slippageBps ?? 300)
+    const make = () => {
+      const shown = this.shownMin?.get(form)
+      return this.w.prepareSwap(tokenIn, tokenOut, amountIn, { ...slip, plan: true, ...(shown && Date.now() - shown.at <= SHOWN_MS ? { atLeast: { amountIn: shown.amountIn, minOut: shown.minOut } } : {}) })
+    }
+    return this.keepPrepared(make(), { tokenIn, tokenOut, slippageBps: o.slippageBps ?? 300 }, make, form)
+  }
+
+  async preparedQuoted(id: string) {
+    for (const until = Date.now() + PREPARED_QUOTE_WAIT_MS; ; ) {
+      const x = this.infoOf(id)
+      if (!x || x.limit || x.state !== 'preparing' || Date.now() > until) {
+        const form = this.preparedById.get(id)?.form
+        if (x?.limit && form) this.showMin(form, x.limit)
+        return x
+      }
+      await new Promise((r) => setTimeout(r, 20))
+    }
   }
 
   preparedInfo(id: string) {
@@ -567,12 +702,12 @@ export class VaultWalletAdapter implements PrivateWallet {
     return this.infoOf(id) ?? { ...e.info, id, kind: e.p.kind, state: e.p.state, amountIn: e.p.amountIn, expiresAt: e.p.expiresAt }
   }
 
-  async submitPrepared(id: string, o: ActOptions & { kinds?: PreparedKind[] } = {}): Promise<PreparedResult> {
+  async submitPrepared(id: string, o: ActOptions & Pick<RelayOptions, 'since'> & { kinds?: PreparedKind[]; limit?: SwapLimit } = {}): Promise<PreparedResult> {
     const e = this.preparedById.get(id)
     if (!e) throw Object.assign(new Error('The prepared transaction is gone: prepare it again'), { code: 5002 })
     if (o.kinds && !o.kinds.includes(e.p.kind)) throw Object.assign(new Error(`not a prepared ${o.kinds.join(' / ')}`), { code: -32602 })
     this.preparedById.delete(id) // single use
-    const { r, timing } = await this.timed(o, () => e.p.submit())
+    const { r, timing } = await this.timed(o, () => e.p.submit(o.limit, relayOf(o)))
     const x = r as { hash: Hex; reproved: boolean; amountIn?: bigint }
     return {
       hash: x.hash, viaTicket: false, reproved: !!x.reproved, kind: e.p.kind, amountIn: x.amountIn ?? e.p.amountIn,
@@ -612,7 +747,7 @@ export class VaultWalletAdapter implements PrivateWallet {
     return this.w.withdraw(token, amount, to, { gasDrop })
   }
 
-  spendToAdapter(token: Address, amount: bigint, adapter: Address, adapterData: Hex, o: { allowVisibleFee?: boolean } = {}) {
+  spendToAdapter(token: Address, amount: bigint, adapter: Address, adapterData: Hex, o: { allowVisibleFee?: boolean; repeatOf?: string; since?: number } = {}) {
     return this.w.spendToAdapter(token, amount, adapter, adapterData, o)
   }
 

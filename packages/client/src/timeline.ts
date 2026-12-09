@@ -81,6 +81,25 @@ export function retryReasonOf(e: unknown): string {
 /** a new per-action id: `<kind>-<8 random hex digits>` */
 export const newOpId = (kind: string) => `${kind}-${randomField(4).toString(16).padStart(8, '0').slice(-8)}`
 
+/** a transaction of an action that was handed to a relayer: whatever the relayer answered, it may still land */
+export interface EarlierSpend {
+  nullifiers: Hex[]
+  /** its outputs: with them the wallet can tell whether it landed. Without, it always counts as open */
+  commitments?: Hex[]
+  /** a ticket: the order that came with the proof (SpendFingerprints.order) */
+  order?: Hex
+  /** the relayer refused its notes (in flight or spent elsewhere) */
+  busy?: boolean
+  /** handed over by this action (not given by its caller, not from an earlier action) */
+  mine?: boolean
+  /** the relayer answered with a clean refusal, or the transaction reverted. Not set: its answer was lost */
+  refused?: boolean
+  /** from an earlier try of the same action, which handed it over at this time (unix ms) */
+  triedAt?: number
+  /** its action ended well, on the relayer's word alone (the own RPC had no receipt) */
+  told?: boolean
+}
+
 /** the timeline of one action; `emit` receives every mark as a progress event */
 export class OpTimeline {
   readonly id: string
@@ -91,6 +110,29 @@ export class OpTimeline {
   hash?: Hex
   /** the first `retry` reason of this action */
   retryReason?: string
+  /** a swap: the output the wallet's own quote named for the route being submitted (never in marks or results) */
+  quotedOut?: bigint
+  /**
+   * what this action handed to the relayer so far and is not known to be dead. Every further proof of the action spends a
+   * note of each of them, so that the chain accepts at most one
+   */
+  earlier: EarlierSpend[] = []
+  /** SendOptions.beforeRelay of this action */
+  beforeRelay?: (a: { nullifiers: Hex[]; commitments: Hex[]; order?: Hex }) => Promise<void>
+  /** SendOptions.mayRelay of this action */
+  mayRelay?: () => Promise<void>
+  /** puts a proof on the wallet's own record before it is handed over (openActions.ts); resolves to what takes it off again */
+  keep?: (a: { nullifiers: Hex[]; commitments: Hex[]; order?: Hex }) => Promise<() => Promise<void>>
+  /** SendOptions.answerMs of this action */
+  answerMs?: number
+  /** beforeRelay / onRelay threw: no further try */
+  calledOff?: boolean
+  /** it waited for notes in flight elsewhere (once per action) */
+  waited?: boolean
+  /** the own RPC has the receipt of its transaction */
+  receipt?: boolean
+  /** a withdrawal: the index of its one-time address (at the start: the one of an earlier try) */
+  freshIndex?: number
 
   constructor(kind: string, private readonly emit: (e: MarkEvent) => void = () => {}) {
     this.id = newOpId(kind)
@@ -128,4 +170,4 @@ export class OpTimeline {
 }
 
 /** what the ticket desk and the relay core need of an op (optional everywhere) */
-export type OpLike = Pick<OpTimeline, 'mark'> & Partial<Pick<OpTimeline, 'hash' | 'retry'>>
+export type OpLike = Pick<OpTimeline, 'mark'> & Partial<Pick<OpTimeline, 'id' | 'hash' | 'retry' | 'quotedOut' | 'earlier' | 'beforeRelay' | 'mayRelay' | 'keep' | 'answerMs' | 'calledOff' | 'waited' | 'receipt'>>

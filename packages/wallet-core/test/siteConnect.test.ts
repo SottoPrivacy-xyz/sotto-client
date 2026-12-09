@@ -125,3 +125,45 @@ test('site wallet: HyperEVM and spot are in its capabilities when the services a
   const st2 = (await bare.request('sotto_getState')) as { capabilities?: string[] }
   assert.ok(st2.capabilities && !st2.capabilities.includes('hyperevm'))
 })
+
+test('"Find my accounts": what the page gets, and the perps panel refreshes; without Web Locks the site funds nothing', async () => {
+  const ring = new Keyring(new MemoryKV(), { kdf })
+  await ring.create(PHRASE, 'pw-123456')
+  const events: string[] = []
+  const site = (locks: boolean) =>
+    new SiteConnect({
+      origin: 'http://localhost:3300', ring: () => ring, prover: {} as never, store: new MemoryStore(), approve: async () => true as never, emit: (e) => events.push(e),
+      network: {
+        ...NET, perps: { hlProxyUrl: 'http://127.0.0.1:1', keeperUrl: 'http://127.0.0.1:1' },
+        private: { deployment: { vault: '0x1529da6884eF79aA8C585D91170c289931371aFc', perpsBridge: '0x561D7c06069cc069cfd10D9C15D014CbCE0396A5', USDC: '0xb47c4C8F73F009CC0C0d3f92B388d13E293F0B65' }, indexerUrl: 'http://127.0.0.1:1', relayerUrl: 'http://127.0.0.1:1' },
+      },
+      ...(locks ? { locks: { request: async (_n, _o, fn) => fn({}) } } : {}),
+    })
+  const sc = site(true)
+  await sc.request('sotto_connect', { wantBalances: true })
+  const a = ['0x1111111111111111111111111111111111111111', '0x2222222222222222222222222222222222222222', '0x3333333333333333333333333333333333333333'] as const
+  ;(sc.perps() as any).recover = async () => ({ added: [{ index: 0, address: a[0], state: 'open' }, { index: 1, address: a[1], state: 'returned' }], reopened: [{ index: 2, address: a[2] }], returning: [{ index: 3, address: a[2] }] })
+  assert.deepEqual(await sc.perpsRecover(), { found: [{ address: a[0], open: true }, { address: a[1], open: false }, { address: a[2], open: true }], returning: 1 })
+  assert.ok(events.includes('sotto_perpsChanged'))
+  // what the panel shows besides sotto_perpsState, and its two buttons
+  const job = (id: string, x: object) => ({ id, kind: 'return', stage: 'retry', actions: ['retry', 'cancel'], ...x })
+  const status = sc.perps().status.bind(sc.perps())
+  const asked: unknown[] = []
+  Object.assign(sc.perps(), {
+    status: async () => ({
+      others: [{ index: 2, address: a[2], state: 'open' }, { index: 1, address: a[1], state: 'closing' }],
+      jobs: [job('a', { auto: true }), job('b', { submitted: true }), job('c', { supersededBy: 'b', actions: ['dismiss'] }), job('d', { stage: 'sent', actions: [] }), job('e', { kind: 'fund', stage: 'ready', actions: ['dismiss'] })],
+    }),
+    jobAction: async (...x: unknown[]) => (asked.push(x), { stage: 'sent' }),
+    select: async (i: number) => void asked.push(i),
+  })
+  assert.deepEqual(await sc.perpsMore(), { others: [{ index: 2, address: a[2] }], returns: { a: 'auto', b: 'retry', c: 'replaced' } })
+  assert.deepEqual(await sc.perpsRetry('b'), { status: 'sent' })
+  await sc.perpsSelect(2)
+  assert.deepEqual(asked, [['b', 'retry'], 2])
+  sc.perps().status = status
+  const funding = async (x: SiteConnect) => (await x.perps().status()).funding
+  assert.equal((await funding(sc)).ok, true)
+  const without = await funding(site(false))
+  assert.ok(!without.ok && /Web Locks/.test(without.reason))
+})

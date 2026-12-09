@@ -54,6 +54,9 @@ export function orderRequest(a: any): OrderRequest {
   return r
 }
 
+/** the account the page shows: refused when another one is in use by then (older pages do not send it) */
+const shown = (a: any): string | undefined => (a?.account === undefined ? undefined : str(a.account, 'account', 42))
+
 /** the Perps action table; `run` wraps long operations (keep the worker alive while a proof / transfer runs) */
 export function perpsActions(resolve: PerpsResolver, run: Run = (fn) => fn()): Record<string, (a?: any) => Promise<unknown>> {
   const svc = async () => {
@@ -82,10 +85,10 @@ export function perpsActions(resolve: PerpsResolver, run: Run = (fn) => fn()): R
     perpsOrder: async (a) => {
       const s = await svc()
       const r = orderRequest(a)
-      return run(() => s.order(r))
+      return run(() => s.order(r, shown(a)))
     },
     /** the order ticket's confirmation: market name, asset id, price, size, notional (nothing is signed) */
-    perpsOrderPreview: async (a) => (await svc()).orderPreview(orderRequest(a)),
+    perpsOrderPreview: async (a) => (await svc()).orderPreview(orderRequest(a), shown(a)),
     perpsOrderConfirm: async (a) => {
       const s = await svc()
       const id = str(a?.id, 'order', 32)
@@ -97,21 +100,27 @@ export function perpsActions(resolve: PerpsResolver, run: Run = (fn) => fn()): R
       const s = await svc()
       const size = a?.size ? Number(a.size) : undefined
       if (size !== undefined && !(size > 0)) throw new Error('bad size')
-      return run(() => s.closePosition(coin(a?.coin), size))
+      return run(() => s.closePosition(coin(a?.coin), size, shown(a)))
     },
     perpsReturn: async (a) => {
       const s = await svc()
-      return run(() => s.returnFunds({ amount: str(a?.amount, 'amount', 24), timing: timing(a?.timing), ...(a?.index !== undefined ? { index: Number(a.index) } : {}) }))
+      return run(() => s.returnFunds({ amount: str(a?.amount, 'amount', 24), timing: timing(a?.timing), account: shown(a), ...(a?.index !== undefined ? { index: Number(a.index) } : {}) }))
     },
     perpsEndSession: async (a) => {
       const s = await svc()
-      return run(() => s.endSession({ timing: timing(a?.timing) }))
+      return run(() => s.endSession({ timing: timing(a?.timing), account: shown(a) }))
     },
     perpsJob: async (a) => {
       const s = await svc()
       const action = String(a?.action) as JobAction
       if (!ACTIONS.includes(action)) throw new Error('unknown action')
       return run(() => s.jobAction(str(a?.id, 'transfer', 32), action))
+    },
+    /** use another open one-time account */
+    perpsSelect: async (a) => {
+      const index = Number(a?.index)
+      if (!Number.isSafeInteger(index)) throw new Error('bad account')
+      return (await svc()).select(index)
     },
     perpsRecover: async () => {
       const s = await svc()

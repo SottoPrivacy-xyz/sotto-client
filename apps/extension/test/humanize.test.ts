@@ -14,6 +14,8 @@ test('known worker / client messages read as plain sentences with the original k
     ['HTTP request failed. URL: https://rpc.example Details: fetch failed', /Cannot reach the network/],
     ['indexer is behind (10/12)', /catching up/],
     ['no route for this pair', /No swap route/],
+    ['slippage: the price is beyond the order level', /price changed since the quote/],
+    ['more than what was confirmed: the relayer fee is higher or paid in another token. Nothing was sent.', /network fee changed since the quote\. Nothing was sent/],
     ['The total cost (gas * gas fee + value) of executing this transaction exceeds the balance of the account.', /Not enough HYPE/],
   ]
   for (const [raw, re] of cases) {
@@ -21,6 +23,27 @@ test('known worker / client messages read as plain sentences with the original k
     assert.match(x.text, re, raw)
     assert.equal(x.detail, raw, `detail keeps the original for ${raw}`)
   }
+})
+
+test('after a hand-over: never "nothing was sent", always "may still go through" and what to check', () => {
+  const hash = `0x${'ab'.repeat(32)}`
+  const refused = `the relayer refused the transaction, but has it: it may still go through (${hash}). The same action with the same amount again excludes it, so that at most one of them happens`
+  const lost = 'the relayer gave no clear answer: the transaction may still go through'
+  for (const raw of [refused, lost, 'relayer tx timeout']) {
+    const { text, detail } = humanError(new Error(raw))
+    assert.match(text, /may still go through.*[Cc]heck your balance or Activity before you try again/, raw)
+    assert.doesNotMatch(text, /nothing was|did not move|new quote|relayer|proof/i, raw)
+    assert.equal(detail, raw)
+  }
+  assert.match(humanText(new Error(refused)), /refused/)
+  assert.match(humanText(new Error(`${refused}. The relayer takes its notes again after 2:05:00 PM`)), /may still go through\. Check your balance or Activity first\. The same again works only after 2:05:00 PM\.$/)
+  const landed = humanText(new Error(`your earlier try went through (${hash}): no second one was made. Do it again if you want another one`))
+  assert.match(landed, /^Your earlier try went through, so no second one was made/)
+  assert.doesNotMatch(landed, /fail|may still/i)
+  // refused before the hand-over (client openActions.ts): not "this may still go through"
+  const full = humanText(new Error('nothing was sent: too many earlier transactions can still land, because their notes are unspent. Try one of them again, or merge your notes, first'))
+  assert.match(full, /^Nothing was sent/)
+  assert.doesNotMatch(full, /may still go through/)
 })
 
 test('simple wallet and input messages get a sentence without a technical detail', () => {
@@ -37,6 +60,13 @@ test('unknown messages pass through as a sentence, without a duplicate detail', 
   assert.equal(humanError(new Error('Already a sentence.')).detail, undefined)
   assert.equal(humanText('plain string error'), 'Plain string error.')
   assert.equal(humanText(''), 'Something went wrong. Try again.')
+})
+
+test('"made in another tab" and a damaged record keep their own words: not a network error, and never "try again"', () => {
+  for (const s of ['the same action was made in another tab or client at the same time, or may have been: this one was not sent. Check the balance, and do it again only if you want another one',
+    'the record of open transactions on this device is damaged: nothing was sent, because an earlier payment can still land. Check which of your last payments arrived before you start a new record']) {
+    assert.equal(humanText(new Error(s)), `T${s.slice(1)}.`)
+  }
 })
 
 test('the perps cap message keeps its figure (the terminal and the site show it)', () => {

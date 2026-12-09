@@ -13,12 +13,16 @@
  *
  * Works in MV3 service workers (no DOM APIs). Service workers are stopped when idle, so an extension should set a
  * chrome.alarms alarm at `await q.nextDueAt()` and call runDue() from the alarm handler.
+ *
+ * Several tabs may run the same queue: every change reads it again and writes it in one turn under a lock, and the tab that
+ * sends an item holds a lease on it, so no other tab sends it too.
  */
 import { xchacha20poly1305 } from '@noble/ciphers/chacha'
 import { sha256 } from '@noble/hashes/sha2'
 import { randomBytes, utf8ToBytes, concatBytes, bytesToHex, hexToBytes } from '@noble/hashes/utils'
 import type { SottoKeys } from './keys'
 import { isRelayerCooldown } from './clients'
+import { storeLockName, withLease, withStoreLock } from './storeMutex'
 import { LOCAL_STORE_LABEL, LOCAL_NS_LABEL, LOCAL_KEY_PREFIX } from './branding'
 
 // ------------------------------------------------------------------ storage
@@ -28,9 +32,18 @@ export interface KVStore {
   get(key: string): Promise<string | null>
   set(key: string, value: string): Promise<void>
   delete(key: string): Promise<void>
+  /**
+   * a name for the place where the values are: the same for every object that reads and writes the same values, another one for
+   * every other place. A store that does not answer then holds up only its own place. Without it, all nameless stores of an
+   * account count as one place
+   */
+  readonly id?: string
+  /** resolves once everything set so far survives a crash (absent: `set` itself is durable) */
+  flush?(): void | Promise<void>
 }
 
 export class MemoryStore implements KVStore {
+  readonly id = `memory-${bytesToHex(randomBytes(6))}`
   private m = new Map<string, string>()
   async get(k: string) {
     return this.m.get(k) ?? null
@@ -46,6 +59,7 @@ export class MemoryStore implements KVStore {
 /** window.localStorage / sessionStorage (pages only; not available in service workers) */
 export function webStorageStore(s: { getItem(k: string): string | null; setItem(k: string, v: string): void; removeItem(k: string): void }): KVStore {
   return {
+    id: 'web',
     get: async (k) => s.getItem(k),
     set: async (k, v) => s.setItem(k, v),
     delete: async (k) => s.removeItem(k),
@@ -59,6 +73,7 @@ export function chromeStorageStore(area: {
   remove(keys: string | string[]): Promise<void>
 }): KVStore {
   return {
+    id: 'extension',
     get: async (k) => ((await area.get(k))[k] as string | undefined) ?? null,
     set: (k, v) => area.set({ [k]: v }),
     delete: (k) => area.remove(k),
@@ -74,17 +89,34 @@ export class EncryptedStore implements KVStore {
   private readonly key: Uint8Array
   private readonly ns: string
 
-  constructor(private readonly inner: KVStore, keys: SottoKeys) {
+  constructor(private readonly inner: KVStore, keys: Pick<SottoKeys, 'viewingKey'>) {
     this.key = sha256(concatBytes(utf8ToBytes(LOCAL_STORE_LABEL), keys.viewingKey))
     this.ns = LOCAL_KEY_PREFIX + bytesToHex(sha256(concatBytes(utf8ToBytes(LOCAL_NS_LABEL), keys.viewingKey))).slice(0, 16) + ':'
   }
 
+  /** a name for the account that tells nothing about it */
+  get scope(): string {
+    return this.ns.slice(LOCAL_KEY_PREFIX.length, -1)
+  }
+
+  get id(): string | undefined {
+    return this.inner.id
+  }
+
+  async flush() {
+    await this.inner.flush?.()
+  }
+
+  /** throws VALUE_DAMAGED when there is a value that cannot be decrypted (the store itself is fine) */
   async get(k: string) {
     const v = await this.inner.get(this.ns + k)
     if (v === null) return null
-    const b = hexToBytes(v)
-    const plain = xchacha20poly1305(this.key, b.slice(0, 24)).decrypt(b.slice(24))
-    return new TextDecoder().decode(plain)
+    try {
+      const b = hexToBytes(v)
+      return new TextDecoder().decode(xchacha20poly1305(this.key, b.slice(0, 24)).decrypt(b.slice(24)))
+    } catch (e) {
+      throw Object.assign(new Error(`a stored value cannot be decrypted: ${(e as Error).message}`), { code: 'VALUE_DAMAGED', cause: e })
+    }
   }
 
   async set(k: string, v: string) {
@@ -197,48 +229,59 @@ export interface ScheduledItem {
   attempts: number
   hash?: string
   error?: string
+  /** what was handed to a relayer for this item and may still land (public fingerprints): the next try excludes it */
+  relayed?: { nullifiers: `0x${string}`[]; commitments: `0x${string}`[] }[]
   /** free-form data for custom executors (no secrets: it is stored, encrypted, on the device) */
   meta?: Record<string, string | number | boolean>
 }
 
-export type Executor = (item: ScheduledItem) => Promise<string | void>
+/** `save` stores the item as it is now (an executor puts `relayed` on record before it hands anything over) */
+export type Executor = (item: ScheduledItem, save?: () => Promise<void>) => Promise<string | void>
 
 const KEY = 'queue/v1'
 const STALE_RUNNING_MS = 15 * 60_000
 const newId = () => bytesToHex(randomBytes(8))
 
 export class PrivacyQueue {
-  constructor(readonly store: KVStore = new MemoryStore()) {}
+  private readonly lock: string
+
+  constructor(readonly store: KVStore = new MemoryStore()) {
+    this.lock = storeLockName('queue', (store as { scope?: string }).scope ?? '', store)
+  }
 
   async list(): Promise<ScheduledItem[]> {
     return loadJson<ScheduledItem[]>(this.store, KEY, [])
   }
 
-  private async save(items: ScheduledItem[]) {
-    // keep finished items for a week so the UI can show them, then forget them (less to lose if the device leaks)
-    const cutoff = Date.now() - 7 * 24 * 3600_000
-    await saveJson(this.store, KEY, items.filter((i) => i.status === 'scheduled' || i.status === 'running' || i.createdAt > cutoff))
+  /** one change of the queue under its lock; `fn` cannot wait for anything */
+  private change<T>(fn: (items: ScheduledItem[]) => T): Promise<T> {
+    return withStoreLock(this.lock, async (late) => {
+      const items = await this.list()
+      const r = fn(items)
+      // keep finished items for a week so the UI can show them, then forget them (less to lose if the device leaks)
+      const cutoff = Date.now() - 7 * 24 * 3600_000
+      if (!late()) {
+        await saveJson(this.store, KEY, items.filter((i) => i.status === 'scheduled' || i.status === 'running' || i.createdAt > cutoff))
+        await this.store.flush?.()
+      }
+      return r
+    })
   }
 
   async add(items: Omit<ScheduledItem, 'id' | 'createdAt' | 'status' | 'attempts'>[]): Promise<ScheduledItem[]> {
     const now = Date.now()
     const added = items.map((i) => ({ ...i, id: newId(), createdAt: now, status: 'scheduled' as const, attempts: 0 }))
-    await this.save([...(await this.list()), ...added])
+    await this.change((all) => void all.push(...added))
     return added
   }
 
   /** cancel one item (by id) or every waiting part of a request (by group). Returns how many were cancelled. */
-  async cancel(idOrGroup: string): Promise<number> {
-    const items = await this.list()
-    let n = 0
-    for (const i of items) {
-      if ((i.id === idOrGroup || i.group === idOrGroup) && i.status === 'scheduled') {
-        i.status = 'cancelled'
-        n++
-      }
-    }
-    await this.save(items)
-    return n
+  cancel(idOrGroup: string): Promise<number> {
+    return this.change((items) => {
+      const waiting = items.filter((i) => (i.id === idOrGroup || i.group === idOrGroup) && i.status === 'scheduled')
+      for (const i of waiting) i.status = 'cancelled'
+      return waiting.length
+    })
   }
 
   /** time (unix ms) of the next waiting item, or null */
@@ -253,33 +296,48 @@ export class PrivacyQueue {
    * Items whose kind has no executor stay scheduled.
    */
   async runDue(executors: Record<string, Executor>, now = Date.now()): Promise<ScheduledItem[]> {
-    const items = await this.list()
-    for (const i of items) if (i.status === 'running' && now - i.notBefore > STALE_RUNNING_MS) i.status = 'scheduled' // crashed mid-run
-    const due = items.filter((i) => i.status === 'scheduled' && i.notBefore <= now && executors[i.kind]).sort((a, b) => a.notBefore - b.notBefore)
+    // 'running' for long, while nobody holds it: the tab that sent it crashed
+    const due = (i: ScheduledItem) => !!executors[i.kind] && i.notBefore <= now && (i.status === 'scheduled' || (i.status === 'running' && now - i.notBefore > STALE_RUNNING_MS))
     const done: ScheduledItem[] = []
-    for (const i of due) {
-      i.status = 'running'
-      i.attempts++
-      await this.save(items)
-      try {
-        const h = await executors[i.kind](i)
-        i.status = 'done'
-        if (h) i.hash = h
-        delete i.error
-      } catch (e) {
-        i.error = String((e as Error)?.message ?? e).slice(0, 300)
-        if (i.attempts >= 3) i.status = 'failed'
-        else {
-          i.status = 'scheduled'
-          const r = new Uint32Array(1)
-          globalThis.crypto.getRandomValues(r)
-          i.notBefore = Date.now() + 5 * 60_000 + (r[0] % (25 * 60_000))
-          if (isRelayerCooldown(e)) i.notBefore = Math.max(i.notBefore, e.retryAfter * 1000 + 60_000 + (r[0] % (5 * 60_000)))
-        }
-      }
-      await this.save(items)
-      done.push(i)
+    for (const { id, kind } of (await this.list()).filter(due).sort((a, b) => a.notBefore - b.notBefore)) {
+      const r = await withLease(`${this.lock}-${id}`, () => this.runOne(id, due, executors[kind]), () => undefined)
+      if (r) done.push(r)
     }
     return done
+  }
+
+  private async runOne(id: string, due: (i: ScheduledItem) => boolean, run: Executor): Promise<ScheduledItem | undefined> {
+    const i = await this.change((items) => {
+      const x = items.find((y) => y.id === id)
+      if (!x || !due(x)) return undefined // sent or cancelled in another tab
+      x.status = 'running'
+      x.attempts++
+      return structuredClone(x)
+    })
+    if (!i) return undefined
+    const save = () =>
+      this.change((items) => {
+        const n = items.findIndex((y) => y.id === id)
+        items.splice(n < 0 ? items.length : n, 1, structuredClone(i))
+      })
+    try {
+      const h = await run(i, save)
+      i.status = 'done'
+      if (h) i.hash = h
+      delete i.error
+    } catch (e) {
+      i.error = String((e as Error)?.message ?? e).slice(0, 300)
+      if (i.attempts >= 3) i.status = 'failed'
+      else {
+        i.status = 'scheduled'
+        const r = new Uint32Array(1)
+        globalThis.crypto.getRandomValues(r)
+        i.notBefore = Date.now() + 5 * 60_000 + (r[0] % (25 * 60_000))
+        const rest = isRelayerCooldown(e) ? e : (e as Error)?.cause
+        if (isRelayerCooldown(rest)) i.notBefore = Math.max(i.notBefore, rest.retryAfter * 1000 + 60_000 + (r[0] % (5 * 60_000)))
+      }
+    }
+    await save()
+    return i
   }
 }

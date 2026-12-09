@@ -21,6 +21,7 @@ import { settingsPage, walletAddPage } from './settings'
 import { sendPage, receivePage, shieldPage } from './flows'
 import { cancelAllPrepared } from './speed'
 import { rewardsHome } from './rewards'
+import { unwrapBanner } from './unwrap'
 
 /** the rewards tab (build.ts `--rewards`, default off: then it is not in the bundle) */
 declare const __REWARDS__: boolean
@@ -189,6 +190,8 @@ async function home(ctx: Ctx, body: HTMLElement) {
   const split = h('div', { class: 'split' })
   const list = h('div', { class: 'coins', 'data-testid': 'coins' })
   const foot = h('div', { class: 'coins-foot' })
+  /** Unwrap to HYPE, while the public address holds WHYPE (unwrap.ts) */
+  const unwrapSlot = h('div', { 'data-testid': 'unwrap-slot' })
   const filter = segmented([['all', 'All'], ['private', 'Private'], ['public', 'Public']] as const, coinFilter, (v) => { coinFilter = v; drawList() }, 'coin-filter')
   // review-3 L-11: once, for a wallet that had accounts > 0 before 1.0 (their private funds are in Account 1)
   const notice = ctx.s.notice ? h('div', { class: 'note public', 'data-testid': 'identity-notice' }, icon('info', 16), h('span', null, ctx.s.notice),
@@ -201,6 +204,7 @@ async function home(ctx: Ctx, body: HTMLElement) {
       actionBtn('Swap', 'swap', () => swapPage(ctx), 'action-swap'),
       actionBtn('Receive', 'receive', () => receivePage(ctx), 'action-receive'),
       actionBtn('Make private', 'shield', () => shieldPage(ctx), 'action-shield')),
+    unwrapSlot,
     h('div', { class: 'coins-head' }, h('h2', null, 'Tokens'), filter),
     list, foot)
 
@@ -216,6 +220,7 @@ async function home(ctx: Ctx, body: HTMLElement) {
   const drawList = () => {
     const p = lastPortfolio
     if (!p) return
+    unwrapSlot.replaceChildren(...[unwrapBanner(ctx, p.rows)].filter((x): x is HTMLElement => !!x))
     const rows = p.rows.flatMap((r: any) => {
       const out: any[] = []
       const pub = BigInt(r.public)

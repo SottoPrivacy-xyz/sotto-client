@@ -16,6 +16,8 @@ export const ERR = {
   quoteExpired: 5002,
   /** relayer / indexer / hl-proxy / keeper unreachable, no route, no USD price */
   serviceUnavailable: 5003,
+  /** a payment / trade reached the relayer and may still go through, or an earlier equal try went through (data.reason): look before trying again */
+  outcomeUnknown: 5004,
 } as const
 
 export class ProviderRpcError extends Error {

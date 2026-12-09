@@ -1,6 +1,8 @@
 import { getAddress, type Address, type Hex } from 'viem'
 import type { Route } from './uniswap'
 import { INTEGRATOR_ID } from './domains'
+import { bounded } from './clients'
+import { QUOTE_MS } from './quoteCache'
 
 /**
  * KyberSwap Aggregator on Elysium (chain slug "elysium"): routes across every DEX it indexes on the chain
@@ -40,10 +42,11 @@ export async function kyberRoute(opts: {
     amountIn: opts.amountIn.toString(),
     excludeRFQSources: 'true', // RFQ quotes bind a taker address and expire fast
   })
-  const r = await f(`${kyberBase(opts.quoteProxyUrl)}/routes?${q}`)
-  if (!r.ok) return null
-  const j = (await r.json()) as any
-  if (j.code !== 0 || !j.data?.routeSummary) return null
+  const j = await bounded(async (signal) => {
+    const r = await f(`${kyberBase(opts.quoteProxyUrl)}/routes?${q}`, { signal })
+    return r.ok ? ((await r.json()) as any) : null
+  }, QUOTE_MS, 'kyber quote: no answer in time (timeout)')
+  if (j?.code !== 0 || !j.data?.routeSummary) return null
   const summary = j.data.routeSummary
   const router = getAddress(j.data.routerAddress)
   // only the known MetaAggregationRouterV2: its calldata is decoded and checked before proving (routeCheck.ts)
@@ -79,7 +82,8 @@ export async function kyberRoute(opts: {
 export async function kyberBuild(route: Route, opts: { adapter: Address; slippageBps: number; deadline: bigint; fetchImpl?: typeof fetch; quoteProxyUrl?: string }) {
   const f = opts.fetchImpl ?? fetch
   const k = (route as any)._kyber as { summary: unknown; router: Address; quoteProxyUrl?: string }
-  const r = await f(`${kyberBase(opts.quoteProxyUrl ?? k.quoteProxyUrl)}/route/build`, {
+  const j = await bounded(async (signal) => (await (await f(`${kyberBase(opts.quoteProxyUrl ?? k.quoteProxyUrl)}/route/build`, {
+    signal,
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
@@ -89,8 +93,7 @@ export async function kyberBuild(route: Route, opts: { adapter: Address; slippag
       slippageTolerance: opts.slippageBps,
       deadline: Number(opts.deadline),
     }),
-  })
-  const j = (await r.json()) as any
+  })).json()) as any, QUOTE_MS, 'kyber build: no answer in time (timeout)')
   if (j.code !== 0) throw new Error(`kyber build: ${j.message}`)
   if (BigInt(j.data.transactionValue ?? '0') !== 0n) throw new Error('kyber route expects native value; use WHYPE as tokenIn')
   if (getAddress(j.data.routerAddress) !== getAddress(KYBER.router)) throw new Error(`kyber build: unknown router ${j.data.routerAddress}`)

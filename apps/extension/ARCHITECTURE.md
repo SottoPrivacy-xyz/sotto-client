@@ -63,6 +63,7 @@ one connect prompt per origin at a time (`-32002`).
 | `chrome.storage.local` (disk) | `wx.vault.v1` | seed phrase | client `encryptVault`: scrypt (N=2^17, r=8, p=1) + XChaCha20-Poly1305 |
 | `chrome.storage.local` | `wx.state.v1` | account names, selected account, **connected sites**, custom networks, indexer/relayer URLs, prover choice | XChaCha20-Poly1305, key = HKDF-SHA256(seed phrase, info `wx/state-key/v1`). Unreadable while locked, so the disk holds **no browsing history** |
 | `chrome.storage.local` | `wx.settings.v1` | auto-lock minutes, popup / side panel, lock with the computer | plaintext (needed before unlock) |
+| `chrome.storage.local` + extension-page `localStorage` | `wx.theme.v1` | colour theme: `system` / `light` / `dark` (`src/popup/theme.ts`; localStorage is the synchronous copy read before the first paint) | plaintext (not secret) |
 | `chrome.storage.local` | `wx.icons.v1` | logos of tokens the user browsed (64 px WebP, max 300) | public images; no balances |
 | `chrome.storage.session` | `wx.session.v1` | the unlocked phrase of every wallet + time of last use (v2 auto-lock) | RAM only, trusted contexts only (`setAccessLevel`), wiped on lock / expiry, gone when the browser closes |
 | `chrome.storage.local` | `wx.phishing.v1` | public phishing / drainer lists | public data |
@@ -239,11 +240,11 @@ Typed client: `packages/client/src/sottoConnect.ts`. Router:
 
 | | |
 |---|---|
-| Origin gate | `BRAND.officialDomains` exact hosts over https (`sottoprivacy.xyz`, `www.sottoprivacy.xyz`), plus `http://localhost` / `127.0.0.1` only when `__DEV__` (dev builds; never the store build). Anything else: 4100 |
+| Origin gate | `BRAND.officialDomains` exact hosts over https (`sottoprivacy.xyz`, `www.sottoprivacy.xyz`), plus `http://localhost` / `127.0.0.1` only when `__DEV__` (dev builds; never the store build). Anything else: the dApp tier below, or 4100 |
 | Grants | per origin `{ balancesShared }` in the keyring's encrypted state (`state.connect`); connect also grants the selected public account for `eth_accounts`. "Show my private balance on this site" is unticked by default; revocable in the Sites tab |
 | Trades | the SAME `PrivateWallet` (quote, swap, buyFast / sellFast with tickets) and `PerpsService` (fundQuote / fund, order, cancel, closePosition, returnFunds, endSession) calls as the popup and the terminal, so FeeGuard, routeCheck, the perps checks and the $5k cap apply unchanged. Swaps are re-quoted at execution (5002 below the quote's minOut) |
 | Approvals | `sottoConnect` (balance checkbox), `sottoSession` (kinds, USD cap, expiry), `sottoAction` (swap / perps fund / order / cancel / close / withdraw: rows built in the worker, rendered as text) |
-| Sessions | one per origin, worker memory only: kinds, USD spend cap reserved before each trade (released on failure), max 8 h; end on lock, `chrome.idle` idle (15 min), worker restart, expiry, Sites tab. Tickets are session-only; `sotto_prepareTickets` warms the click path and runs a few background proving rounds |
+| Sessions | one per origin, worker memory only: kinds, USD spend cap reserved before each trade (released when the trade fails and nothing of it can land; kept after `OUTCOME_UNKNOWN`), max 8 h; end on lock, `chrome.idle` idle (15 min), worker restart, expiry, Sites tab. Tickets are session-only; `sotto_prepareTickets` warms the click path and runs a few background proving rounds |
 | USD prices (cap only) | USDC = 1; WHYPE = HYPE mid via hl-proxy (fallback WHYPE -> USDC quote); others via a route quote into WHYPE; cached 60 s |
 | Events | `sotto_balancesChanged` / `sotto_perpsChanged` (only to origins with balances shared), `sotto_sessionChanged`, `sotto_locked`, `sotto_progress`, `sotto_prepared` (speed, below) |
 | Speed (click → inclusion) | see the table below; code in `packages/wallet-core/src/connect.ts` + `speed.ts`, tests in `packages/wallet-core/test/speed.test.ts` |
@@ -256,7 +257,7 @@ Speed methods (not yet in the typed client). Older wallets answer 4200, and ever
 | `sotto_unwatchQuotes` | `{ tokens? }` → `true` (all of the site's watches without `tokens`) | unlocked |
 | `sotto_warm` | — → `{ warm: true, watching }`: relayer keep-alive, ticket store, tree counters, cached WHYPE USD price; renews the site's watches. Call every ~2 s while a trade screen is visible | connected site; no window |
 | `sotto_prepare` | `{ kind: 'swap', tokenIn, tokenOut, amountIn, slippageBps?, wait? }` → `{ id, kind, state: 'preparing', amountIn, expiresAt }` (with `wait: true`: when ready, incl. `amountOut`, `minOut`). The proof is made now and stays in the wallet; its notes are reserved until submit / cancel / expiry (~2 min). At most 3 per site (the oldest is cancelled). Only swaps: send / withdraw are not Connect methods | connected site; no window; nothing spent |
-| `sotto_submitPrepared` | `{ id, tag? }` → `{ hash, status: 'included', viaTicket: false, reproved, expectedOut, amountIn, op?, timeline?, relayer?, blockNumber? }`. Unknown / used / expired id → 5002 `{ reason: 'PREPARED_GONE' }` | EXACTLY `sotto_swap`'s rule: inside a session with `swap` its USD cap is reserved (no window); otherwise the same `sottoAction` swap window (rows from a fresh quote, "at least" re-checked after it) BEFORE the relay. Refused → the prepared notes are freed |
+| `sotto_submitPrepared` | `{ id, tag? }` → `{ hash, status: 'included', viaTicket: false, reproved, expectedOut, amountIn, op?, timeline?, relayer?, blockNumber? }`. Unknown / used / expired id → 5002 `{ reason: 'PREPARED_GONE' }` | EXACTLY `sotto_swap`'s rule: inside a session with `swap` its USD cap is reserved (no window); otherwise the same `sottoAction` swap window (the numbers of the proof, "at least" re-checked after it) BEFORE the relay. Refused → the prepared notes are freed |
 | `sotto_cancelPrepared` | `{ id }` → `true` / `false` | connected site |
 | `tag` on `sotto_ticket` / `sotto_swap` / `sotto_submitPrepared` | `[A-Za-z0-9_.:-]{1,40}`; results also carry `op`, `timeline` (`[{ mark, at }]`), `relayer` timings, `blockNumber` | unchanged |
 | event `sotto_progress` | `{ tag?, op, mark, at, hash?, blockNumber?, timings? }` per mark (click, ticket-selected, quote-ready, exec-ready, proof-ready, signed, submitted, relayer-sent, included, confirmed), only to the origin that started the action. No amounts, notes or keys | — |
@@ -265,6 +266,77 @@ Speed methods (not yet in the typed client). Older wallets answer 4200, and ever
 `sotto_watchQuotes`, `sotto_unwatchQuotes`, `sotto_warm` and `sotto_cancelPrepared` do not count as user activity
 (they do not extend the auto-lock). The popup uses the same wallet calls through its own UI actions (`warm`,
 `prepareSend` / `prepareUnshield` / `prepareSwap`, `preparedWait`, `submitPrepared`, `cancelPrepared`).
+
+**Shown numbers are limits** (official site and popup swaps). `quote({ slippageBps })` asks the client library for a `swapPlan`: the
+rounded amount, and who pays the relayer fee. The fee shown is a cap: the fee now, all merges of own notes included, plus room
+for a 20 % rise. A private HYPE note pays it: "You pay" is the amount and the fee is a line of its own (`gasFee`, "up to");
+when HYPE is also the paid token, "You pay" contains it. Otherwise the fee comes off before the rounding and "You pay" /
+`amountIn` contains it (no `gasFee` then); a HYPE buy keeps its amount and has the fee on top. More than one transaction is
+shown too (`transactions`). The quote's `limit` (amount, minimum, fee cap, merges) goes with `swap` / `submitPrepared`:
+every path (ticket, prepared proof, proof at the click, a second proof) keeps to it, else nothing is sent and the site
+gets 5002. The popup's Swap page sends only with the limit of the form as it is now.
+
+**After a hand-over there is no "nothing was sent".** When the relayer has a proof and the action ends with an error, whatever
+it was, the wallet throws `OUTCOME_UNKNOWN`: the site gets 5004 (`data.reason`, `sent: 'unknown'`, `refused`, `hash?`), never
+5002, which the site answers with a second trade. The session limit stays used. 5004 with `reason: 'EARLIER_LANDED'`: an
+equal earlier try went through and no second one was made. The content script answers 5004 too when the worker goes
+away during a request that can move money. Proofs made ahead take over the minimum last shown, and a quote never shows more than a ready
+proof guarantees, so a quick click needs no second proof. `sotto_ticket` trades are not bound to a quote.
+
+### Third-party sites (dApp tier)
+
+Rules, limits and error texts: `packages/wallet-core/src/connectDapps.ts`; flows: `connectDappTier.ts`; wallet-side facts
+(phishing list, token list, Activity): `src/background/dapps.ts`. Typed client for websites: `@sottoprivacy/sdk/dapp`
+(`packages/sotto-sdk/src/dapp.ts`). Only a backend with `dapps` opens it: the in-site wallet has none and stays
+official-only. Origins: every https origin that is not official; in dev builds also `http://<name>.localhost` and
+`http://[::1]` (plain `localhost` stands for the official site there).
+
+| Method | Params → result | Window |
+|---|---|---|
+| `sotto_getState` | — → `{ version, capabilities: ['dapp'], connected, locked? }` (`locked` for a connected site only) | none |
+| `sotto_connect` | — → the same. No public address, no `eth_accounts` grant, no balances | once per origin (plus the unlock window) |
+| `sotto_disconnect` | — → `true` | none |
+| `sotto_requestAddress` | — → `{ address, link }` | always |
+| `sotto_requestPayment` | `{ to, token, amount, label? }` (`token`: `'USDC'`, `'HYPE'` or an address; `amount`: base units) → `{ hash, status: 'included', earlier? }` | always |
+| `sotto_quote` | `{ tokenIn, tokenOut, amountIn, slippageBps? ≤ 500 }` → `{ quoteId, tokenIn, tokenOut, amountIn, amountOut, minOut, slippageBps, expiresAt }` (priced for exactly `amountIn`) | none |
+| `sotto_swap` | `{ quoteId }` → `{ hash, status: 'included', earlier? }` | always, no session covers it |
+| any other `sotto_*` | 4100 `{ reason: 'OFFICIAL_ONLY' }` (allowlist `DAPP_METHODS`: a new method is closed until it is added there) | — |
+
+Grants carry `tier: 'dapp'`; neither tier accepts the other's. Events: only `sotto_disconnected` (`DAPP_EVENTS`), checked in
+`SottoConnect.emit` and again in the worker's `emit`. Errors carry `data.reason` and `data.sent`: `false` = certainly
+nothing was sent; 5004 with `'unknown'` = it may have been (never retry). Internal error texts never reach the site. An
+amount the user cannot pay still opens the window, with Confirm off, so a site cannot probe the balance. Recipient
+(@name), token and decimals are resolved before the window, the fee and a swap's amounts while it is open; Confirm works
+only when all of them are shown, and those values are what is sent. Afterwards the wallet and the grant must still be the same.
+`accountsChanged` on lock or wallet switch goes only to sites that saw an account.
+
+- **The window is the limit.** The swapped amount is rounded (`roundExit`) once, for the window, and proved as it is
+  (`exactIn`); "You get at least" is the floor in the proof (`minOutPer`); the relayer fee, all merges of own notes
+  included, is shown as "up to" (current fee + 20 %) and enforced before proving (`SendOptions.cap`, `SPEND_OVER_CAP`).
+  Quotes use the site's own amount, so the private rounding is in none of them.
+- **"Not sent" needs evidence.** `sent: false` after the click means that no proof was handed to the relayer, or that the
+  chain shows another transaction spent its notes (`spendOutcome`). A refusal of the relayer is no evidence: the wallet
+  looks at the chain for about 7 s, then answers 5004. Further routes of one swap spend a note of the earlier
+  proofs, so at most one can land.
+- **Record.** `DappBook` (`dapps.ts`) writes the spend with its fingerprints into the encrypted Activity list, bound to the
+  paying account, before the proof leaves. Open records are looked up after unlock, when Activity opens and
+  before the same payment is shown again; while one is open the repeat warning stays. They are never dropped.
+- **Repeats.** Equal = same site, recipient, token and amount, or same site, pair and amount. While an equal one is open, a
+  confirmed repeat spends a note of it (`conflictWith`), so at most one of the two lands; if the earlier one did, the answer is
+  its hash with `earlier: true`. Once it is settled, the same payment again is a new one (with a notice for 10 minutes).
+- **No balance oracle.** Before the window only what does not depend on the wallet is looked up: the site's input, the token,
+  the recipient, the price of the site's own amount. A site can make its token slow to quote for chosen amounts, so a
+  look-up that depends on the notes could be timed there. Fee, merges, the rounded amount, its price and the repeat
+  warning are worked out once the window is open (`approve(…, rest)`, `Approvals.request`); until then the popup shows "…"
+  and `Approvals.resolve` refuses. A request ends with its window or page at once, whatever still runs. One that cannot be
+  paid has Confirm off and ends in the same 4001. Windows open in steps of 500 ms after the request, which hides what the
+  wallet still knows of other sites' tokens.
+- **Window layout** (`src/popup/dappWindow.ts`): site (two lines at most, registrable domain complete), amount, token,
+  recipient and fee are pinned, buttons too; the rest scrolls. Confirm works after one second in which the window was
+  visible, focused and got no press (`confirmGuard`).
+- **Limits** (`DAPP_LIMITS`) count per registrable domain (`siteDomain`: the open second levels per country and the
+  common shared hosts; there is no public suffix list here, an unknown one errs towards the shorter name). A page that goes away closes its window (`gone`); a payment that is being sent
+  does not use up one of the three windows of all sites.
 
 ## Brand and name-dependent constants
 

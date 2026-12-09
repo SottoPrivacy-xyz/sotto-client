@@ -101,6 +101,9 @@ export function quoteTransport(inner: Transport, o: { ttlMs?: number; max?: numb
   }) as Transport
 }
 
+/** a quote service without a complete answer after this time is left out */
+export const QUOTE_MS = 10_000
+
 /**
  * A fetch whose identical GETs (same URL, no body) share one response while in flight and for `ttlMs` (default 1 s)
  * after it; each caller gets its own clone. Other requests pass through.
@@ -117,7 +120,8 @@ export function coalescingFetch(f: typeof fetch, o: { ttlMs?: number } = {}): ty
     if (!hit || hit.until <= now) {
       if (m.size > 200) for (const [x, v] of m) if (v.until <= now) m.delete(x)
       const p = f(input, init)
-      const e = { until: Number.POSITIVE_INFINITY, p }
+      // one that never answers is asked again
+      const e = { until: now + QUOTE_MS, p }
       m.set(k, e)
       p.then(
         (r) => {

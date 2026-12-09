@@ -8,11 +8,13 @@ import { h, call, errBox, action, errorBlock, field, hint, type Child } from './
 import { icon, pageHead, listRow, segmented, shortAddr, usd } from './ui'
 import type { Ctx } from './wallet'
 import { BRAND } from '../brand'
+import { themeLabel, themeSettings } from './themeSettings'
+import { contactsPage } from './contacts'
 
 const AUTOLOCK: [number, string][] = [[5, '5 minutes'], [10, '10 minutes'], [20, '20 minutes'], [60, '1 hour'], [240, '4 hours'], [0, 'When the browser closes']]
 export const autoLockText = (m: number) => AUTOLOCK.find(([x]) => x === m)?.[1] ?? `${m} minutes`
 
-type Sub = 'sites' | 'autolock' | 'phrase' | 'services' | 'network' | 'wallets' | 'password' | 'about' | 'privacy' | 'reset' | 'name'
+type Sub = 'sites' | 'autolock' | 'phrase' | 'services' | 'network' | 'wallets' | 'password' | 'about' | 'privacy' | 'reset' | 'name' | 'theme'
 
 export function settingsPage(ctx: Ctx, open?: Sub) {
   const s = ctx.s
@@ -22,6 +24,7 @@ export function settingsPage(ctx: Ctx, open?: Sub) {
     h('div', { class: 'pagebody flush', 'data-testid': 'settings' },
       h('div', { class: 'group-title' }, 'Wallet'),
       listRow({ icon: 'wallet', title: 'Wallets & accounts', sub: 'Rename, add, import, remove', onclick: sub('wallets'), testid: 'set-wallets' }),
+      listRow({ icon: 'book', title: 'Contacts', sub: 'Saved addresses for Send', onclick: () => contactsPage(ctx, () => settingsPage(ctx)), testid: 'set-contacts' }),
       listRow({ icon: 'key', title: 'Recovery phrase', sub: 'Show your 12 or 24 words', onclick: sub('phrase'), testid: 'set-phrase' }),
       listRow({ icon: 'shieldCheck', title: '@name', sub: 'Your name and its post-quantum key', onclick: sub('name'), testid: 'set-name' }),
       h('div', { class: 'group-title' }, 'Security & privacy'),
@@ -30,6 +33,7 @@ export function settingsPage(ctx: Ctx, open?: Sub) {
       listRow({ icon: 'link', title: 'Connected sites', onclick: sub('sites'), testid: 'set-sites' }),
       listRow({ icon: 'key', title: 'Change password', onclick: sub('password') }),
       h('div', { class: 'group-title' }, 'General'),
+      listRow({ icon: 'circleHalf', title: 'Theme', sub: themeLabel(), onclick: sub('theme'), testid: 'set-theme' }),
       listRow({ icon: 'panel', title: 'Open Sotto in', sub: s.settings?.openIn === 'sidepanel' ? 'Side panel' : 'Popup', onclick: sub('about'), testid: 'set-openin' }),
       listRow({ icon: 'globe', title: 'Network', sub: s.network?.name, onclick: sub('network'), testid: 'set-network' }),
       listRow({ icon: 'server', title: 'Services', sub: 'Indexer, relayer, Hyperliquid proxy, bridge keeper', onclick: sub('services'), testid: 'set-services' }),
@@ -48,7 +52,7 @@ function settingsSub(ctx: Ctx, k: Sub) {
     const body = h('div', { class: 'pagebody' })
     const titles: Record<Sub, string> = {
       sites: 'Connected sites', autolock: 'Auto-lock', phrase: 'Recovery phrase', services: 'Services', network: 'Network',
-      wallets: 'Wallets & accounts', password: 'Change password', about: 'About & display', privacy: 'Privacy', reset: 'Reset wallet', name: '@name',
+      wallets: 'Wallets & accounts', password: 'Change password', about: 'About & display', privacy: 'Privacy', reset: 'Reset wallet', name: '@name', theme: 'Theme',
     }
     switch (k) {
       case 'autolock': {
@@ -124,6 +128,9 @@ function settingsSub(ctx: Ctx, k: Sub) {
         break
       case 'name':
         namePage(body)
+        break
+      case 'theme':
+        themeSettings(body)
         break
       case 'wallets':
         void walletsList(ctx, body)
@@ -237,10 +244,11 @@ async function sitesList(body: HTMLElement) {
           h('div', { class: 'grow' },
             h('b', null, new URL(x.origin).host),
             x.accounts.length ? h('div', { class: 'muted mono' }, x.accounts.map(shortAddr).join(', ')) : null,
-            x.connect ? h('div', { class: 'muted', 'data-testid': 'site-connect' }, `Sotto Connect · private balance ${x.connect.balancesShared ? 'shown' : 'hidden'}`) : null,
+            x.connect?.tier === 'dapp' ? h('div', { class: 'muted', 'data-testid': 'site-dapp' }, 'Private wallet: can ask for payments, swaps and your private address. Each opens a window.') : null,
+            x.connect && !x.connect.tier ? h('div', { class: 'muted', 'data-testid': 'site-connect' }, `Sotto Connect · private balance ${x.connect.balancesShared ? 'shown' : 'hidden'}`) : null,
             x.connect?.session ? h('div', { class: 'muted', 'data-testid': 'site-session' },
               `Trading session: ${x.connect.session.kinds.join(', ')} · ${usd(x.connect.session.spentUsd)} of ${usd(x.connect.session.maxSpendUsd)} · until ${new Date(x.connect.session.expiresAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`) : null,
-            x.connect ? h('div', { class: 'row' },
+            x.connect && !x.connect.tier ? h('div', { class: 'row' },
               h('button', { class: 'chip', 'data-testid': 'site-share', onclick: async () => { await call('siteBalances', { origin: x.origin, shared: !x.connect.balancesShared }); again() } }, x.connect.balancesShared ? 'Hide private balance' : 'Show private balance'),
               x.connect.session ? h('button', { class: 'chip', 'data-testid': 'site-end-session', onclick: async () => { await call('siteEndSession', { origin: x.origin }); again() } }, 'End trading session') : null) : null),
           h('button', { class: 'chip danger', onclick: async () => { await call('revokeSite', { origin: x.origin }); again() } }, 'Disconnect'))))

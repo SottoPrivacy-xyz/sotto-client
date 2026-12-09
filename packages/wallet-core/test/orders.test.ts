@@ -30,8 +30,8 @@ function harness(o: { jitter?: { min: number; max: number }; failTimes?: number;
   let fails = o.failTimes ?? 0
   let lost = o.failAfterSubmit ?? 0
   let n = 0
-  // the options object minus the onMark callback (what the wallet is asked to do)
-  const rec = (op: string, args: unknown[]) => calls.push({ op, args: args.map((a) => (a && typeof a === 'object' && 'onMark' in (a as object) ? (({ onMark: _m, ...rest }) => rest)(a as any) : a)) })
+  // the options object minus the callbacks (what the wallet is asked to do)
+  const rec = (op: string, args: unknown[]) => calls.push({ op, args: args.map((a) => (a && typeof a === 'object' && 'onMark' in (a as object) ? (({ onMark: _m, beforeRelay: _b, mayRelay: _g, ...rest }) => rest)(a as any) : a)) })
   const run = (args: unknown[], ok: () => { hash: string }) => {
     const x = args.at(-1) as { onMark?: (m: { mark: string; hash?: string }) => void }
     if (fails > 0) { fails--; throw new Error('relayer busy') }
@@ -655,4 +655,64 @@ test('R3: during the size backoff an order still arms when the impact-corrected 
   h.clock.t += 5_000
   await h.engine.tick()
   assert.equal(h.calls.length, 1, 'armed and filled inside the backoff')
+})
+
+// ---------------------------------------------------------------- a store that reaches the disk later (SDK fileStore)
+
+/** values live in memory; `disk` is what a killed process leaves behind */
+function lateStore(disk = new Map<string, string>()) {
+  const mem = new Map(disk)
+  const s = { disk, broken: false, get: async (k: string) => mem.get(k) ?? null, set: async (k: string, v: string) => void mem.set(k, v), flush: async () => { if (s.broken) throw new Error('disk full'); for (const [k, v] of mem) disk.set(k, v) } }
+  return s
+}
+function lateEngine(store: ReturnType<typeof lateStore>, send: () => Promise<{ hash: string }>, found: { hash: string } | null = null) {
+  const part = async (x: any) => { await store.flush().catch(() => {}); await x.beforeRelay({ nullifiers: ['0x01'], commitments: ['0x02'] }); x.onMark?.({ mark: 'submitted' }); return send() }
+  return new OrderEngine({
+    store, defaultPayToken: WHYPE, jitterMs: { min: 0, max: 0 }, confirmSamples: 1, exclusive: (fn) => fn(), changes: (fn) => fn(), reconcile: async () => found,
+    feed: { price: async () => 1 },
+    executor: { recordsHandover: true, buy: (_t, _p, _a, x) => part(x), sell: (_t, _p, _h, x) => part(x), withdraw: (_t, _a, _d, x) => part(x), balance: async () => 100n * E18 },
+  })
+}
+
+for (const spec of [
+  { kind: 'dca', token: MEME, amount: E18, intervalMs: 3_600_000, count: 1 },
+  { kind: 'limit-buy', token: MEME, amount: E18, maxPrice: 2 },
+  { kind: 'exit', token: MEME, amount: E18, stopLoss: 2 },
+] as any[]) test(`a process killed right after the hand-over does not send the part again (${spec.kind})`, async () => {
+  const store = lateStore()
+  let sent = 0
+  let left: Map<string, string> | undefined
+  const a = lateEngine(store, async () => { sent++; left = new Map(store.disk); return { hash: '0xaa' } })
+  await a.create(spec)
+  await a.tick()
+  assert.equal(sent, 1)
+  // the next process starts from what was on disk when the relayer got the transaction
+  const b = lateEngine(lateStore(left), async () => { sent++; return { hash: '0xbb' } })
+  await b.load()
+  for (let i = 0; i < 3; i++) await b.tick()
+  assert.equal(sent, 1)
+  const [o] = await b.list()
+  assert.notEqual(o.status, 'active')
+  assert.equal(o.relayed?.length ?? 1, 1)
+})
+
+test('nothing is handed over when the record cannot be written to disk', async () => {
+  const store = lateStore()
+  let sent = 0
+  const a = lateEngine(store, async () => { sent++; return { hash: '0xaa' } })
+  await a.create({ kind: 'limit-buy', token: MEME, amount: E18, maxPrice: 2 } as any)
+  store.broken = true
+  await a.tick()
+  assert.equal(sent, 0)
+})
+
+test('a cancelled order stays cancelled after a kill', async () => {
+  const store = lateStore()
+  const a = lateEngine(store, async () => ({ hash: '0xaa' }))
+  const o = await a.create({ kind: 'limit-buy', token: MEME, amount: E18, maxPrice: 0.5 } as any)
+  await store.flush()
+  await a.cancel(o.id)
+  const b = lateEngine(lateStore(store.disk), async () => ({ hash: '0xbb' }))
+  await b.load()
+  assert.equal((await b.list())[0].status, 'cancelled')
 })

@@ -25,7 +25,7 @@ function setup(o: { inner?: MemoryStore; backend?: ReturnType<typeof fakeBackend
   const svc = new PerpsService({
     keys, store: new EncryptedStore(inner, keys), chainId: 99901, hlApi: b.hlUrl, keeperUrl: b.keeperUrl, builder: FAKE_BUILDER,
     deployment: { perpsBridge: FAKE_BRIDGE, USDC: RELAY.usdc[99901], WHYPE }, vault: b.vault, chain: b.chain, fetch: b.fetch, now,
-    returnDelay: { minMs: MIN, maxMs: 2 * MIN },
+    returnDelay: { minMs: MIN, maxMs: 2 * MIN }, scanPace: { weight: 1e9 },
   })
   const ui = perpsActions(async () => svc)
   return { b, svc, ui, inner, advance: (ms: number) => { off += ms } }
@@ -448,11 +448,10 @@ test('mainnet 2026-12-01: a return interrupted while "sending" (wallet closed) b
   const j: any = await s.ui.perpsReturn({ amount: '100', timing: 'private' })
   assert.equal(j.stage, 'scheduled')
   // the service worker stopped in the middle of sendReturn: the stored job says 'sending'
-  const st = (s.svc as any).state
-  const stored = st.jobs.find((x: any) => x.id === j.id)
-  stored.stage = 'sending'
-  stored.updatedAt = Date.now()
-  await (s.svc as any).save()
+  const store = new EncryptedStore(s.inner, keys)
+  const st = JSON.parse((await store.get('perps.v1.99901'))!)
+  Object.assign(st.jobs.find((x: any) => x.id === j.id), { stage: 'sending', updatedAt: Date.now() })
+  await store.set('perps.v1.99901', JSON.stringify(st))
   // the next worker (same store) picks it up
   const early = new PerpsService({ ...(s.svc as any).d, now: () => Date.now() })
   await early.tick()
@@ -537,6 +536,45 @@ test('privacy #1: a second install of the same seed never funds an account the f
   // transfer indexes are random, not 0, 1, 2 ...
   assert.ok(ja.transferIndex !== 0 || jb.transferIndex !== 0)
   assert.equal(perpsTransferKeys(keys, ja.accountIndex, ja.transferIndex).helper.address, ja.helper)
+})
+
+test('funding tells the vault which account it is for: only another funding of the same account is a repeat', async () => {
+  const a = setup()
+  const pay = a.b.vault.spendToAdapter
+  const asked: { adapter: string; amount: bigint; repeatOf?: string }[] = []
+  a.b.vault.spendToAdapter = async (token, amount, adapter, data, ...o: { repeatOf?: string }[]) => {
+    asked.push({ adapter: adapter.toLowerCase(), amount, repeatOf: o[0]?.repeatOf })
+    return pay(token, amount, adapter, data)
+  }
+  const fund = async (s: ReturnType<typeof setup>) => {
+    const q: any = await s.ui.perpsFundQuote({ amount: '100' })
+    await s.ui.perpsFund({ quoteId: q.id })
+    s.b.keeper.run()
+    await s.svc.tick()
+    return q.account as string
+  }
+  const one = await fund(a)
+  const again = await fund(a)
+  const other = await fund(setup({ backend: a.b }))
+  assert.equal(again, one)
+  assert.notEqual(other, one)
+  assert.equal(new Set(asked.map((x) => `${x.adapter}:${x.amount}`)).size, 1, 'the bridge and the amount do not tell them apart')
+  assert.deepEqual(asked.map((x) => x.repeatOf), [one, one, other])
+})
+
+test('funding: "may still go through" and "the earlier one went through" are not reported as a failed payment', async () => {
+  for (const code of ['OUTCOME_UNKNOWN', 'EARLIER_LANDED', 'MADE_ELSEWHERE', 'RECORD_DAMAGED']) {
+    const s = setup()
+    const asked: any[] = []
+    s.b.vault.spendToAdapter = async (...a: any[]) => {
+      asked.push(a[4])
+      throw Object.assign(new Error('from the vault'), { code })
+    }
+    const q: any = await s.ui.perpsFundQuote({ amount: '100' })
+    await assert.rejects(s.svc.fund(q.id, { since: 5 }), (e: any) => e.code === code && e.message === (code === 'RECORD_DAMAGED' ? 'The private payment failed: from the vault' : 'from the vault'))
+    // asked once, with the moment of the user's call: the vault stops it when another tab paid since
+    assert.deepEqual(asked.map((x) => x.since), [5])
+  }
 })
 
 test('privacy #4: transfers are tracked from the keeper status, with no RPC read of the forwarders from this device', async () => {

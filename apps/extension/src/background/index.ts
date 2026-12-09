@@ -12,6 +12,7 @@ import { buildPortfolio, priceBook, type BalanceIn } from '@sotto/wallet-core/po
 import { planHlSpotBuy } from '@sotto/wallet-core/hlSpot'
 import { HyperEvmBridge } from '@sotto/wallet-core/hyperEvm'
 import { QuoteWatches } from '@sotto/wallet-core/speed'
+import { executePublicSwap, publicQuoteToWire, publicSwapChain, quotePublicSwap, type PublicSwapDeps } from '@sotto/wallet-core/publicSwap'
 import { chromeLocal, chromeSession } from './storage'
 import { Permissions, normalizeOrigin } from './permissions'
 import { handleRequest, type ProviderBackend, type TxParams } from './provider'
@@ -22,6 +23,7 @@ import { BUILTIN_NETWORKS, DEFAULT_CHAIN_ID, type NetworkConfig } from '../share
 import { PORT_PROVIDER, PORT_UI, STORE } from '../shared/constants'
 import { toRpcError } from '../shared/errors'
 import { toWire } from '../shared/json'
+import { limitFromWire, limitToWire } from '../shared/swapLimit'
 import { BRAND } from '../brand'
 import { decodePaymentLink, encodePaymentLink, SottoKeys, Note, buildVaultTree, buildVaultTransaction, assetOf, chromeStorageStore, EncryptedStore, bridgeAbi, priorityProver, type HonkProof, type VaultProverLike } from '@sotto/client'
 
@@ -35,13 +37,19 @@ import { createRelayer } from '../integrations/relayer'
 import { PerpsService, type PerpsChain } from '../integrations/perps'
 import { perpsActions } from './perpsActions'
 import { SottoConnect, isSottoMethod, type ConnectBackend, type ConnectGrants } from './connect'
+import { activityView, addActivity, dappBook, dappsBackend, type ActivityItem } from './dapps'
+import { DAPP_EVENTS, cleanLine } from '@sotto/wallet-core/connectDapps'
 import { connectBridge } from './connectBridge'
 import { extendsSession } from './autolock'
+import { depositError } from './gasNeeded'
+import { maxSpend, refuseShort } from './spendable'
 import { backgroundAccounts, identityNotice, IDENTITY_NOTICE_FLAG } from './legacy'
 import { bridgeSendMismatch, withdrawMismatch, QUOTE_KEEP_MS, type BridgeQuoteRecord, type ExitPreviewRecord } from './sendBinding'
 import { OrderEngine, denominationsFor, historyReconciler, walletPriceFeed, walletExecutor, type OrderWallet, type OrderEvent, type OrderKind } from '@sotto/wallet-core/orders'
 import { OrdersHost, type OrdersScope } from './orders'
 import { extensionRewards } from './rewards'
+import { unwrapActions } from './unwrap'
+import { contactsUi } from './contacts'
 
 const EXT_ORIGIN = new URL(chrome.runtime.getURL('')).origin
 const local = chromeLocal()
@@ -97,7 +105,9 @@ const walletProver = priorityProver(routedProver)
 
 // ------------------------------------------------------------------ networks
 
-const networks = (): NetworkConfig[] => [...BUILTIN_NETWORKS, ...(keyring.unlocked ? keyring.state.networks : [])]
+/** user-added ones may carry a name from before provider.ts checked it: cleaned, because windows print it */
+const networks = (): NetworkConfig[] =>
+  [...BUILTIN_NETWORKS, ...(keyring.unlocked ? keyring.state.networks : []).map((n) => ({ ...n, name: cleanLine(n.name), currency: { ...n.currency, name: cleanLine(n.currency.name) } }))]
 const network = (id: number) => networks().find((n) => n.chainId === id)
 
 const chainOf = (n: NetworkConfig) =>
@@ -130,7 +140,16 @@ const UI_CHAIN = '#wallet' // the popup's own network selection, stored like a s
 
 const sitePorts = new Map<string, Set<chrome.runtime.Port>>()
 
+/**
+ * Sites that saw a public account (memory only): the only ones told when it goes away. Every other site would learn from
+ * `accountsChanged` the moment the wallet locks or another wallet is chosen.
+ */
+const seesAccounts = new Set<string>()
+const noteAccounts = (origin: string) => { if (permissions()?.isConnected(origin)) seesAccounts.add(origin) }
+
 function emit(origin: string, event: string, data: unknown) {
+  // the last gate for sotto_* events: third-party sites get the ones of their tier only, whoever calls this
+  if (event.startsWith('sotto_') && !connect.allowed(origin) && !DAPP_EVENTS.has(event)) return
   for (const p of sitePorts.get(origin) ?? []) {
     try {
       p.postMessage({ event, data })
@@ -149,7 +168,8 @@ keyring.onLock = () => {
   hyperEvms.clear()
   privateCache.clear()
   connect.onLock(sitePorts.keys()) // trading sessions end; the official site hears sotto_locked
-  for (const origin of sitePorts.keys()) emit(origin, 'accountsChanged', [])
+  for (const origin of sitePorts.keys()) if (seesAccounts.has(origin) || connect.allowed(origin)) emit(origin, 'accountsChanged', [])
+  seesAccounts.clear()
   void chrome.runtime.sendMessage({ type: 'locked' }).catch(() => {})
 }
 
@@ -176,10 +196,13 @@ function switchedWallet() {
   exitPreviews.clear()
   hyperEvms.clear()
   const p = permissions()
+  connect.walletSwitched()
   for (const origin of sitePorts.keys()) {
-    emit(origin, 'accountsChanged', p ? p.accounts(origin) : [])
-    emit(origin, 'sotto_balancesChanged', null)
+    if (seesAccounts.has(origin) || p?.isConnected(origin) || connect.allowed(origin)) emit(origin, 'accountsChanged', p ? p.accounts(origin) : [])
+    if (connect.allowed(origin)) emit(origin, 'sotto_balancesChanged', null)
   }
+  seesAccounts.clear()
+  for (const origin of sitePorts.keys()) noteAccounts(origin)
   void chrome.runtime.sendMessage({ type: 'wallet' }).catch(() => {})
   startPrivate() // the newly selected wallet's private side comes up (device cache + delta)
   startOrders()
@@ -284,7 +307,11 @@ chrome.runtime.onConnect.addListener((port) => {
     let set = sitePorts.get(origin)
     if (!set) sitePorts.set(origin, (set = new Set()))
     set.add(port)
+    void ready.then(() => noteAccounts(origin))
+    // closed, reloaded or navigated away: a window still open for a third-party site's Sotto request goes with the page
+    const gone = new AbortController()
     port.onDisconnect.addListener(() => {
+      gone.abort()
       set!.delete(port)
       if (!set!.size) sitePorts.delete(origin)
     })
@@ -292,11 +319,13 @@ chrome.runtime.onConnect.addListener((port) => {
       if (!msg || msg.type === 'ping' || typeof msg.id !== 'number') return
       await ready
       try {
-        // auto-lock counts from real use only: a site's polling or reads never extend it (review-3 M-5, autolock.ts)
-        if (keyring.unlocked && extendsSession({ from: 'site', method: String(msg.method) })) keyring.touch()
+        // auto-lock counts from real use only: a site's polling or reads never extend it (review-3 M-5, autolock.ts),
+        // and no call of a third-party site does (the user's click in the approval window counts on its own)
+        if (keyring.unlocked && connect.allowed(origin) && extendsSession({ from: 'site', method: String(msg.method) })) keyring.touch()
         const req = { method: msg.method, params: msg.params }
-        // sotto_* (Sotto Connect): official origins only, gated inside connect.handle
-        const result = isSottoMethod(msg.method) ? await connect.handle(origin, req) : await handleRequest(backend, origin, req)
+        // sotto_* (Sotto Connect): the official site, and the small dApp tier for others; gated inside connect.handle
+        const result = isSottoMethod(msg.method) ? await connect.handle(origin, req, gone.signal) : await handleRequest(backend, origin, req)
+        noteAccounts(origin)
         port.postMessage({ id: msg.id, result })
       } catch (e) {
         try {
@@ -382,6 +411,7 @@ function startPrivate() {
     // in this worker is not loaded eagerly (a worker restart would load it again on every wake-up)
     const w = privateWallet(n)
     await keepAlive(() => w.start({ warmup: false }))
+    await connect.settleSpends(n.chainId) // a third-party payment that was cut off by a restart or a lock
   })().catch(() => {})
 }
 void ready.then((open) => {
@@ -438,7 +468,7 @@ function perpsService(n: NetworkConfig): PerpsService | { unavailable: string } 
   let s = perpsServices.get(n.chainId)
   if (!s) {
     s = newPerpsService(n, keyring.sottoKeys(), {
-      spendToAdapter: (t, a, ad, data) => privateWallet(n).spendToAdapter(t, a, ad, data),
+      spendToAdapter: (t, a, ad, data, o) => privateWallet(n).spendToAdapter(t, a, ad, data, o),
       fee: (t, k) => privateWallet(n).fee(t, k),
       unshield: (t, a, to, g) => privateWallet(n).unshield(t, a, to, g),
     })
@@ -465,7 +495,7 @@ function perpsServiceFor(n: NetworkConfig, account: number): PerpsService | null
     const entry: { s?: PerpsService; w?: VaultWalletAdapter } = {}
     const wallet = () => (entry.w ??= new VaultWalletAdapter(privateEnv(n), keys, keyring.privateAddress(account), () => {}))
     entry.s = newPerpsService(n, keys, {
-      spendToAdapter: (t, a, ad, data) => wallet().spendToAdapter(t, a, ad, data),
+      spendToAdapter: (t, a, ad, data, o) => wallet().spendToAdapter(t, a, ad, data, o),
       fee: (t, kind) => wallet().fee(t, kind),
       unshield: (t, a, to, g) => wallet().unshield(t, a, to, g),
     })
@@ -497,10 +527,12 @@ const tokenInfoCache = new Map<string, { symbol: string; decimals: number }>()
 
 const connectBackend: ConnectBackend = {
   unlocked: () => keyring.unlocked,
-  ensureUnlocked: (origin) => backend.ensureUnlocked(origin),
+  async ensureUnlocked(origin, gone) {
+    if (!keyring.unlocked) await approvals.request(origin, 'unlock', {}, gone)
+  },
   grants: () => (keyring.unlocked ? (keyring.state.connect ??= {}) as ConnectGrants : null),
   saveGrants: () => keyring.update(() => {}),
-  approve: (origin, kind, payload) => approvals.request(origin, kind, payload) as any,
+  approve: (origin, kind, payload, gone, rest) => approvals.request(origin, kind, payload, gone, rest) as any,
   publicAddress: () => keyring.selected.address,
   async grantAccount(origin, address) {
     const p = permissions()
@@ -560,6 +592,23 @@ const connectBackend: ConnectBackend = {
   run: keepAlive,
   emit,
   depositKeys: () => (keyring.unlocked ? keyring.sottoKeys() : null),
+  // third-party sites (dapps.ts): only facts the wallet has itself
+  dapps: dappsBackend({
+    lists: () => phishing.get(),
+    // the built-in networks only: a network a site added brings no "known" tokens
+    network: (chainId) => BUILTIN_NETWORKS.find((n) => n.chainId === chainId),
+    erc20: async (chainId, token) => {
+      const c = clientFor(chainId)
+      const [symbol, decimals] = await Promise.all([
+        c.readContract({ address: token, abi: erc20Abi, functionName: 'symbol' }).catch(() => '?'),
+        c.readContract({ address: token, abi: erc20Abi, functionName: 'decimals' }),
+      ])
+      return { symbol: String(symbol), decimals: Number(decimals) }
+    },
+    address: () => ({ address: keyring.privateAddress(), link: encodePaymentLink(keyring.sottoKeys().address, { withKey: true }) }),
+    seesAccount: (origin) => !!permissions()?.isConnected(origin),
+    book: () => dappBook(wallets.active),
+  }),
 }
 
 const connect = new SottoConnect(connectBackend, { officialDomains: BRAND.officialDomains, dev: __DEV__ })
@@ -608,24 +657,10 @@ void applyOpenIn()
 
 // ------------------------------------------------------------------ activity (this device only, in the encrypted state)
 
-interface ActivityItem {
-  at: number
-  kind: string
-  title: string
-  detail?: string
-  amount?: string
-  status: 'pending' | 'confirmed' | 'failed'
-  private?: boolean
-  hash?: string
-  account: number
-}
-async function logActivity(x: Omit<ActivityItem, 'at' | 'account'>) {
+async function logActivity(x: Omit<ActivityItem, 'at' | 'account' | 'dapp'>) {
   if (!keyring.unlocked) return
   const item: ActivityItem = { ...x, at: Date.now(), account: keyring.state.selected }
-  await keyring.update((st) => {
-    const s2 = st as any
-    s2.activity = [item, ...((s2.activity as ActivityItem[] | undefined) ?? [])].slice(0, 200)
-  }).catch(() => {})
+  await keyring.update((st) => { st.activity = addActivity(st.activity, item) }).catch(() => {})
 }
 
 // ------------------------------------------------------------------ prices, memes, tokens (public market data)
@@ -664,7 +699,16 @@ async function memes(n: NetworkConfig): Promise<MemeLike[]> {
   }
 }
 /** last private balances per private address (a sync takes seconds; Home shows the last one meanwhile) */
-const privateCache = new Map<string, { at: number; balances: BalanceIn[] }>()
+const privateCache = new Map<string, { at: number; balances: BalanceIn[]; stale?: boolean }>()
+/** counts the actions that move private funds: a reading that began before the last one is old when it arrives */
+let privateMoves = 0
+function privateMoved() {
+  privateMoves++
+  for (const x of privateCache.values()) x.stale = true
+}
+
+/** the Swap page has no slippage setting: the wallet's default */
+const POPUP_SLIPPAGE_BPS = 300
 
 /** symbol or address -> ERC-20 address on the network (HYPE / 'native' / 'WHYPE' -> WHYPE: the vault holds wrapped HYPE) */
 function tokenAddress(n: NetworkConfig, v: unknown): Address {
@@ -675,6 +719,14 @@ function tokenAddress(n: NetworkConfig, v: unknown): Address {
     return getAddress(String(w))
   }
   return getAddress(s)
+}
+/** a public swap's side as the popup sends it: 'native' (HYPE) or a token address (WHYPE stays WHYPE here) */
+const publicSide = (v: unknown): Address | 'native' => (v === 'native' ? 'native' : getAddress(String(v ?? '')))
+/** the shared public-swap code over this network: its RPC, its WHYPE, KyberSwap through the keeper's quote proxy */
+function publicSwapDeps(n: NetworkConfig): PublicSwapDeps {
+  const w = n.private?.deployment?.WHYPE
+  if (!w) throw new Error('no WHYPE on this network')
+  return { chain: publicSwapChain(clientFor(n.chainId)), whype: getAddress(String(w)), quoteProxyUrl: perpsEnv(n).keeperUrl }
 }
 async function decimalsOf(n: NetworkConfig, token: Address): Promise<number> {
   const k = catalogFor(n.chainId, n.private?.deployment).find((t) => t.address !== 'native' && t.address.toLowerCase() === token.toLowerCase())
@@ -754,6 +806,7 @@ const orders = new OrdersHost({
       unshieldTimed: (t, amount, to, g, x) => keepAlive(() => wallet().unshieldTimed(t, amount, to, g, x)),
       balances: () => wallet().balances(),
       freshAddress: () => wallet().freshAddress(),
+      recordsHandover: true,
     }
     return new OrderEngine({
       store: new EncryptedStore(chromeStorageStore(chrome.storage.local), keys),
@@ -829,10 +882,18 @@ function nextFreshAddress(): Address {
   return keyring.evmAddressOf(next)
 }
 
+/** before a send or withdrawal: an amount the notes can never pay is refused here, before merges cost a fee */
+function affordable(n: NetworkConfig, token: Address, kind: 'transfer' | 'withdraw' | 'withdraw_gas', amount: bigint) {
+  const w = privateWallet(n)['w']
+  return refuseShort(amount, (x) => w.spendPreview(token, kind, x, { local: 'all' }), (x) => w.spendPreview(token, kind, x))
+}
+
 const ui: Record<string, (a: any) => Promise<unknown>> = {
   ...perpsActions(async () => perpsService(network(await uiChain())!), keepAlive),
   // client-side orders: ordersStatus / ordersList / ordersPrice / ordersCreate / ordersCancel / ordersPause / ordersResume / ordersClear
   ...orders.actions(),
+  // Unwrap to HYPE: unwrapQuote / unwrapWhype (WHYPE on the selected public account -> native HYPE, signed here)
+  ...unwrapActions({ network: async () => network(await uiChain())!, client: (n) => clientFor(n.chainId), address: () => keyring.selected.address as Address, signer: () => keyring.signer(keyring.selected.address), log: logActivity, keepAlive }),
   async status() {
     const chainId = await uiChain()
     const n = network(chainId)!
@@ -887,8 +948,9 @@ const ui: Record<string, (a: any) => Promise<unknown>> = {
     if (avail.ok && (a?.sync || !priv)) {
       if (a?.sync) {
         try {
+          const moves = privateMoves
           const b = await keepAlive(() => privateWallet(n).balances())
-          priv = { at: Date.now(), balances: b.map((x) => ({ token: x.token, symbol: x.symbol, decimals: x.decimals, balance: x.balance })) }
+          priv = { stale: moves !== privateMoves, at: Date.now(), balances: b.map((x) => ({ token: x.token, symbol: x.symbol, decimals: x.decimals, balance: x.balance })) }
           privateCache.set(key, priv)
         } catch (e) {
           privError = toRpcError(e).message
@@ -900,7 +962,7 @@ const ui: Record<string, (a: any) => Promise<unknown>> = {
     const p = buildPortfolio({ catalog, publicBalances: pub, privateBalances: priv?.balances ?? [], prices })
     return {
       ...p,
-      private: avail.ok ? { ok: true, syncedAt: priv?.at ?? null, syncing: !priv, error: privError } : { ok: false, reason: avail.reason },
+      private: avail.ok ? { ok: true, syncedAt: priv?.at ?? null, syncing: !priv || (!!priv.stale && !a?.sync), error: privError } : { ok: false, reason: avail.reason },
     }
   },
   /** Swap token picker: Main / stocks / Elysium tokens / memes (+ Hyperliquid spot and stock perps for that destination) */
@@ -931,11 +993,12 @@ const ui: Record<string, (a: any) => Promise<unknown>> = {
     const usd = Number(a?.usd)
     const rows = await hlRows(n)
     const symbol = (rows.find((r) => r.coin === coin) as any)?.base ?? coin
-    const plan = planHlSpotBuy((await s.status({ balances: true })) as any, coin, usd)
+    const st = await s.status({ balances: true })
+    const plan = planHlSpotBuy(st as any, coin, usd)
     if (!plan.ok) throw new Error(plan.reason)
     const fund = plan.steps.find((x) => x.kind === 'fund')
     if (!fund) {
-      await keepAlive(() => s.order({ coin, side: 'buy', type: 'market', size: String(usd), sizeIn: 'usd' }))
+      await keepAlive(() => s.order({ coin, side: 'buy', type: 'market', size: String(usd), sizeIn: 'usd' }, st.active?.address))
       await logActivity({ kind: 'hlSpot', title: `Bought ${symbol}`, detail: 'Hyperliquid spot', amount: `$${usd.toFixed(2)}`, status: 'confirmed' })
       return { stage: 'bought' }
     }
@@ -950,8 +1013,9 @@ const ui: Record<string, (a: any) => Promise<unknown>> = {
   },
   /** this wallet's activity on this device (selected account), newest first, plus HyperEVM sends in flight */
   async activity() {
-    const own = (((keyring.state as any).activity as ActivityItem[] | undefined) ?? []).filter((x) => x.account === keyring.state.selected)
-    return own.slice(0, 100)
+    // open third-party payments are looked up first (nothing to do without one)
+    await withTimeout(connect.settleSpends(await uiChain()).catch(() => {}), 3_000, undefined)
+    return activityView(keyring.state)
   },
   /** a plain public transfer from the selected public account (native HYPE or an ERC-20) */
   /**
@@ -1116,12 +1180,32 @@ const ui: Record<string, (a: any) => Promise<unknown>> = {
     const kind = a.kind === 'withdraw' || a.kind === 'withdraw_gas' ? a.kind : 'transfer'
     return privateWallet(n).fee(getAddress(a.token), kind)
   },
+  /** Send page, Max: the most that can be sent or withdrawn, the fees of every transaction it takes included */
+  async maxPrivate(a) {
+    const n = network(await uiChain())!
+    const kind = a.kind === 'withdraw' || a.kind === 'withdraw_gas' ? a.kind : 'transfer'
+    const token = getAddress(a.token)
+    return keepAlive(async () => {
+      const w = privateWallet(n)
+      const row = (await w.balances()).find((x) => getAddress(x.token) === token)
+      return maxSpend(row?.balance ?? 0n, (x) => w['w'].spendPreview(token, kind, x, { local: 'all' }))
+    })
+  },
   async shield(a) {
     const n = network(await uiChain())!
     const token = tokenAddress(n, a.token)
     const from = keyring.signer(keyring.selected.address)
     const decimals = await decimalsOf(n, token)
-    return keepAlive(() => privateWallet(n).shield(from, token, parseUnits(String(a.amount), decimals)))
+    try {
+      return await keepAlive(() => privateWallet(n).shield(from, token, parseUnits(String(a.amount), decimals)))
+    } catch (e) {
+      const c = clientFor(n.chainId)
+      throw await depositError(e, {
+        hype: token.toLowerCase() === String(n.private?.deployment?.WHYPE).toLowerCase(),
+        balance: () => c.getBalance({ address: from.address }),
+        maxFeePerGas: async () => (await c.estimateFeesPerGas()).maxFeePerGas,
+      })
+    }
   },
   async sendPrivate(a) {
     const n = network(await uiChain())!
@@ -1130,7 +1214,12 @@ const ui: Record<string, (a: any) => Promise<unknown>> = {
       if (!/^@[a-z0-9_]{1,32}$/i.test(to)) throw new Error('invalid @name')
     } else decodePaymentLink(to) // throws on anything that is not a valid private address (or payment link)
     // with the action's timeline ({ hash, op, timeline, relayer, blockNumber }); its marks reach the popup as progress
-    return keepAlive(() => privateWallet(n).sendTimed(getAddress(a.token), to, parseUnits(String(a.amount), Number(a.decimals))))
+    const token = getAddress(a.token)
+    const amount = parseUnits(String(a.amount), Number(a.decimals))
+    return keepAlive(async () => {
+      await affordable(n, token, 'transfer', amount)
+      return privateWallet(n).sendTimed(token, to, amount)
+    })
   },
   /** Send page: what the gas drop delivers (HYPE wei) and the relayer fee with / without it, in the token's units */
   async gasDropQuote(a) {
@@ -1151,7 +1240,10 @@ const ui: Record<string, (a: any) => Promise<unknown>> = {
     const bad = withdrawMismatch(exitPreviews.get(String(a.previewId ?? '')), { token, amount, decimals: Number(a.decimals), chainId: n.chainId }, Date.now())
     if (bad) throw new Error(bad)
     exitPreviews.delete(String(a.previewId))
-    return keepAlive(() => privateWallet(n).unshieldTimed(token, amount, to, gasDrop))
+    return keepAlive(async () => {
+      await affordable(n, token, gasDrop ? 'withdraw_gas' : 'withdraw', amount)
+      return privateWallet(n).unshieldTimed(token, amount, to, gasDrop)
+    })
   },
   // ---------------------------------------------------------------- speed: warm click path, proofs made while editing
   /**
@@ -1201,11 +1293,18 @@ const ui: Record<string, (a: any) => Promise<unknown>> = {
     if (to.startsWith('@')) {
       if (!/^@[a-z0-9_]{1,32}$/i.test(to)) throw new Error('invalid @name')
     } else decodePaymentLink(to)
-    return privateWallet(n).prepareSend(getAddress(a.token), to, parseUnits(String(a.amount), Number(a.decimals)))
+    const token = getAddress(a.token)
+    const amount = parseUnits(String(a.amount), Number(a.decimals))
+    await affordable(n, token, 'transfer', amount)
+    return privateWallet(n).prepareSend(token, to, amount)
   },
   async prepareUnshield(a) {
     const n = network(await uiChain())!
-    return privateWallet(n).prepareUnshield(getAddress(a.token), parseUnits(String(a.amount), Number(a.decimals)), getAddress(a.to), a.gasDrop === true)
+    const token = getAddress(a.token)
+    const typed = parseUnits(String(a.amount), Number(a.decimals))
+    // the wallet rounds the typed amount like the preview did: that one is what has to be paid
+    await affordable(n, token, a.gasDrop === true ? 'withdraw_gas' : 'withdraw', privateWallet(n)['w'].exitAmount(token, typed))
+    return privateWallet(n).prepareUnshield(token, typed, getAddress(a.to), a.gasDrop === true)
   },
   async prepareSwap(a) {
     const n = network(await uiChain())!
@@ -1222,7 +1321,9 @@ const ui: Record<string, (a: any) => Promise<unknown>> = {
   },
   async submitPrepared(a) {
     const n = network(await uiChain())!
-    return keepAlive(() => privateWallet(n).submitPrepared(String(a.id)))
+    // a swap only within the numbers the popup showed
+    const limit = limitFromWire(a.limit)
+    return keepAlive(() => privateWallet(n).submitPrepared(String(a.id), limit ? { limit, kinds: ['swap'] } : { kinds: ['send', 'withdraw'] }))
   },
   async cancelPrepared(a) {
     const n = network(await uiChain())!
@@ -1247,11 +1348,15 @@ const ui: Record<string, (a: any) => Promise<unknown>> = {
     if (!(bps > 0 && bps <= 10_000)) throw new Error('bad sell share')
     return keepAlive(() => privateWallet(n).sellFast(getAddress(String(a.token)), bps))
   },
-  /** quote for any pair (amount in units of tokenIn) */
+  /**
+   * quote for any pair (amount in units of tokenIn): what the Swap page shows, with the `limit` that it passes back to
+   * swapPrivate / submitPrepared. `live`: a refresh of the numbers on screen (the shared background quote)
+   */
   async swapQuote(a) {
     const n = network(await uiChain())!
     const amount = parseUnits(String(a.amount), Number(a.decimals ?? 18))
-    return keepAlive(() => privateWallet(n).quote(tokenAddress(n, a.tokenIn), tokenAddress(n, a.tokenOut), amount))
+    const q = await keepAlive(() => privateWallet(n).quote(tokenAddress(n, a.tokenIn), tokenAddress(n, a.tokenOut), amount, { slippageBps: POPUP_SLIPPAGE_BPS, ...(a.live === true ? { shared: true } : {}) }))
+    return { ...q, limit: q.limit && limitToWire(q.limit) }
   },
   async swapPrivate(a) {
     const n = network(await uiChain())!
@@ -1260,7 +1365,43 @@ const ui: Record<string, (a: any) => Promise<unknown>> = {
     if (tin === tout) throw new Error('pick two different tokens')
     const amount = parseUnits(String(a.amount), Number(a.decimals ?? 18))
     if (amount <= 0n) throw new Error('enter an amount')
-    return keepAlive(() => privateWallet(n).swap(tin, tout, amount))
+    const limit = limitFromWire(a.limit)
+    if (!limit) throw new Error('Get a price for this swap first.')
+    return keepAlive(() => privateWallet(n).swap(tin, tout, amount, { slippageBps: POPUP_SLIPPAGE_BPS, limit }))
+  },
+  /**
+   * Swap → From: Public: a swap from the selected PUBLIC account, not the private balance (wallet-core publicSwap.ts:
+   * KyberSwap through the keeper's quote proxy like private swaps, HYPE <-> WHYPE as a 1:1 wrap / unwrap). The quote
+   * signs nothing; publicSwap sends from that account (exact-amount approval first when needed, gas in HYPE) and keeps
+   * to the minimum the page showed. Public on chain: the address, the tokens and the amounts.
+   */
+  async publicSwapQuote(a) {
+    const n = network(await uiChain())!
+    const amount = parseUnits(String(a.amount), Number(a.decimals ?? 18))
+    const q = await quotePublicSwap(publicSwapDeps(n), { account: keyring.selected.address as Address, tokenIn: publicSide(a.tokenIn), tokenOut: publicSide(a.tokenOut), amountIn: amount, slippageBps: POPUP_SLIPPAGE_BPS })
+    return publicQuoteToWire(q)
+  },
+  async publicSwap(a) {
+    const n = network(await uiChain())!
+    const amount = parseUnits(String(a.amount), Number(a.decimals ?? 18))
+    const minOut = typeof a.minOut === 'string' && /^\d{1,78}$/.test(a.minOut) ? BigInt(a.minOut) : undefined
+    if (minOut === undefined) throw new Error('Get a price for this swap first.')
+    const from = keyring.signer(keyring.selected.address)
+    const chain = chainOf(n)
+    const wallet = createWalletClient({ account: from, chain, transport: http(n.rpcUrl) })
+    const tin = publicSide(a.tokenIn)
+    const tout = publicSide(a.tokenOut)
+    try {
+      const r = await keepAlive(() => executePublicSwap(
+        { ...publicSwapDeps(n), send: (tx) => wallet.sendTransaction({ account: from, chain, ...tx }) },
+        { account: from.address, tokenIn: tin, tokenOut: tout, amountIn: amount, minOut, slippageBps: POPUP_SLIPPAGE_BPS },
+      ))
+      await logActivity({ kind: 'swap', title: `Swapped ${String(a.symbolIn ?? '')} → ${String(a.symbolOut ?? '')}`.trim(), detail: 'from your public address', amount: `-${a.amount}`, status: 'confirmed', private: false, hash: r.hash })
+      return { hash: r.hash, approveHash: r.approveHash ?? null, amountOut: r.amountOut.toString(), minOut: r.minOut.toString() }
+    } catch (e) {
+      await logActivity({ kind: 'swap', title: `Swap ${String(a.symbolIn ?? '')} → ${String(a.symbolOut ?? '')} failed`, detail: 'from your public address', amount: `-${a.amount}`, status: 'failed', private: false })
+      throw e
+    }
   },
   /** symbol / decimals of any ERC-20 on the network (public read) */
   async tokenInfo(a) {
@@ -1306,12 +1447,16 @@ const ui: Record<string, (a: any) => Promise<unknown>> = {
     if (!env.relayerUrl) throw new Error('no relayer URL')
     return createRelayer(env.relayerUrl).info()
   },
+  /** `whole`: waits until the payload is complete */
   async approvalGet(a) {
+    if (a.whole === true) await approvals.get(String(a.id))?.ready
     const p = approvals.get(String(a.id))
     if (!p) throw new Error('This request is no longer pending')
     const n = network((p.payload as any)?.chainId ?? DEFAULT_CHAIN_ID)
     return {
-      id: p.id, origin: p.origin, kind: p.kind, payload: p.payload, report: await p.report,
+      id: p.id, origin: p.origin, kind: p.kind, loading: p.loading, payload: p.payload, report: await p.report, official: connect.allowed(p.origin),
+      // a public account shown to a site that already uses the private wallet links the two: the window says so
+      privateSite: keyring.unlocked && connect.sites().some((x) => x.origin === p.origin && x.tier === 'dapp'),
       chain: n ? { chainId: n.chainId, name: n.name, currency: n.currency } : null,
       accounts: keyring.unlocked ? keyring.accounts() : null, selected: keyring.unlocked ? keyring.state.selected : null,
     }
@@ -1326,6 +1471,8 @@ const ui: Record<string, (a: any) => Promise<unknown>> = {
       const r = (await p.report) as any
       if (r?.message?.findings?.some((f: any) => f.code === 'PRIVATE_KEY_MESSAGE')) throw new Error('This message is blocked for your safety')
     }
+    // enforced here too: a payment or swap the window shows as impossible cannot be confirmed
+    if (p.kind.startsWith('dapp') && (p.payload as any)?.blocked) throw new Error('This request cannot be confirmed')
     if (p.kind === 'connect') {
       const accounts = (Array.isArray(a.accounts) ? a.accounts : []).map(String)
       if (!accounts.length || !accounts.every((x: string) => keyring.owns(x))) throw new Error('choose at least one of your accounts')
@@ -1340,7 +1487,7 @@ const ui: Record<string, (a: any) => Promise<unknown>> = {
     const list: any[] = (permissions()?.list() ?? []).map((x) => ({ ...x }))
     for (const c of connect.sites()) {
       const row = list.find((x) => x.origin === c.origin)
-      const info = { balancesShared: c.balancesShared, session: c.session }
+      const info = { balancesShared: c.balancesShared, session: c.session, ...(c.tier ? { tier: c.tier } : {}) }
       if (row) row.connect = info
       else list.push({ origin: c.origin, accounts: [], grantedAt: c.grantedAt, lastUsed: c.lastUsed, connect: info })
     }
@@ -1447,6 +1594,9 @@ const ui: Record<string, (a: any) => Promise<unknown>> = {
   },
 }
 
+// the address book of the wallet in use (encrypted with its state; contacts.ts)
+Object.assign(ui, contactsUi(() => keyring))
+
 // a private-balance change made in the popup is announced to the official site too (sotto_balancesChanged, no payload,
 // only to origins the user allowed to see the balance)
 /** what the Activity tab lists (this device only, encrypted with the wallet's state) */
@@ -1474,6 +1624,19 @@ for (const [k, describe] of Object.entries(ACTIVITY)) {
     } catch (e) {
       await logActivity({ ...describe(a, null), status: 'failed' })
       throw e
+    }
+  }
+}
+
+// Home and the Send page read the private balance again after anything that moves it (also when it failed: it may have landed)
+for (const k of ['shield', 'sendPrivate', 'unshield', 'buyFast', 'sellFast', 'swapPrivate', 'submitPrepared', 'bridgeSend', 'perpsFund']) {
+  const f = ui[k]
+  if (!f) continue
+  ui[k] = async (a) => {
+    try {
+      return await f(a)
+    } finally {
+      privateMoved()
     }
   }
 }
@@ -1599,7 +1762,7 @@ async function placePendingSpot(n: NetworkConfig) {
     const unknownOwner = p.account === undefined && !job
     if (job?.stage === 'ready') {
       try {
-        await keepAlive(() => s.order({ coin: p.coin, side: 'buy', type: 'market', size: String(p.usd), sizeIn: 'usd' }))
+        await keepAlive(() => s.order({ coin: p.coin, side: 'buy', type: 'market', size: String(p.usd), sizeIn: 'usd' }, job.account)) // the account the USDC went to
         await logActivity({ kind: 'hlSpot', title: `Bought ${p.symbol}`, detail: 'Hyperliquid spot', amount: `$${p.usd.toFixed(2)}`, status: 'confirmed' })
       } catch (e) {
         await logActivity({ kind: 'hlSpot', title: `${p.symbol} buy not placed`, detail: toRpcError(e).message.slice(0, 80), status: 'failed' })

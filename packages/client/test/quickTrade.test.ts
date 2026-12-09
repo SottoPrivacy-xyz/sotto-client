@@ -215,16 +215,27 @@ test('prepared swap refused by the relayer simulation: retryReason recorded, fee
   void env
 })
 
-test('prepared swap refused as "already being relayed": the retry uses other notes; a note in flight here is caught before sending', async () => {
+test('prepared swap refused as "already being relayed": other notes once the other transaction landed, else the same ones; a note in flight here is caught before sending', async () => {
   const { w, env } = wallet([{ amount: E18, token: WHYPE }, { amount: E18, token: WHYPE }, { amount: 2n * 10n ** 16n, token: WHYPE }, { amount: 3n * 10n ** 16n, token: WHYPE }],
     { env: { submitErrorOnce: { status: 400, body: { error: 'refused: these notes are already being relayed' } } } })
   const p = w.prepareSwap(WHYPE, MEME, E17)
   await p.ready
+  // another device of this wallet spends them: its transaction lands a moment later
+  setTimeout(() => (env.spentNullifiers = [...env.submitted[0].body.proof.inputNullifiers]), 100)
   const r = await p.submit()
   assert.equal(r.reproved, true)
   assert.match(r.retryReason ?? '', /already being relayed/)
   const [a, b] = env.submitted.map((s) => s.body.proof.inputNullifiers as string[])
   assert.ok(!a.some((n) => n !== '0x' + '0'.repeat(64) && b.includes(n)), 'the retry spends none of the refused notes')
+  // nothing landed: the relayer still has the first proof, so the second one has to exclude it
+  const d = wallet([{ amount: E18, token: WHYPE }, { amount: E18, token: WHYPE }, { amount: 2n * 10n ** 16n, token: WHYPE }, { amount: 3n * 10n ** 16n, token: WHYPE }],
+    { env: { submitErrorOnce: { status: 400, body: { error: 'refused: these notes are already being relayed' } } } })
+  ;(d.w as any).earlierWaitMs = 100
+  const q = d.w.prepareSwap(WHYPE, MEME, E17)
+  await q.ready
+  await q.submit()
+  const [x, y] = d.env.submitted.map((s) => s.body.proof.inputNullifiers as string[])
+  assert.ok(x.some((n) => y.includes(n)))
   // in-flight notes of this wallet: the prepared proof is not sent (it would be refused), it is proved again
   const c = wallet([{ amount: E18, token: WHYPE }, { amount: E18, token: WHYPE }, { amount: 2n * 10n ** 16n, token: WHYPE }, { amount: 3n * 10n ** 16n, token: WHYPE }])
   const s = c.w.prepareSwap(WHYPE, MEME, E17)

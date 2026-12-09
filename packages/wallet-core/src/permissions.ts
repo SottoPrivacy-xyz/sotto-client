@@ -17,7 +17,7 @@ const LOOPBACK = new Set(['localhost', '127.0.0.1', '[::1]'])
 
 /**
  * Canonical origin string, or null if a dapp on it must not get a provider at all.
- * Allowed: https://*, and http:// only on loopback (local development). Opaque origins ("null", file:, data:,
+ * Allowed: https://*, and http:// only on loopback, `*.localhost` too (local development). Opaque origins ("null", file:, data:,
  * blob:, about:), other extensions and non-web schemes are refused.
  */
 export function normalizeOrigin(origin: string | undefined | null): string | null {
@@ -29,7 +29,7 @@ export function normalizeOrigin(origin: string | undefined | null): string | nul
     return null
   }
   if (u.protocol === 'https:') return u.origin
-  if (u.protocol === 'http:' && LOOPBACK.has(u.hostname)) return u.origin
+  if (u.protocol === 'http:' && (LOOPBACK.has(u.hostname) || u.hostname.endsWith('.localhost'))) return u.origin
   return null
 }
 

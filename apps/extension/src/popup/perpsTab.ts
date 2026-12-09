@@ -110,7 +110,7 @@ export async function perpsHome(ctx: Ctx, body: HTMLElement) {
     const place = (sd: 'buy' | 'sell', b: HTMLButtonElement) => action(b, box, async () => {
       side = sd
       if (!st.active) throw new Error('Add funds to your trading account first.')
-      const req = { coin: r.coin, side: sd, type: 'market', size: size.value.trim(), sizeIn: 'usd', leverage, marginMode: 'cross' }
+      const req = { coin: r.coin, side: sd, type: 'market', size: size.value.trim(), sizeIn: 'usd', leverage, marginMode: 'cross', account: st.active.address }
       const p = await call('perpsOrderPreview', req)
       confirmSheet(p, async () => { await call('perpsOrderConfirm', { id: p.id }); ctx.tab('perps') })
     })
@@ -134,7 +134,7 @@ export async function perpsHome(ctx: Ctx, body: HTMLElement) {
     ...(ps.length ? ps.map((p) => {
       const close = h('button', { class: 'pill-btn small', 'data-testid': `close-${p.coin}` }, 'Close') as HTMLButtonElement
       const pbox = errBox()
-      close.onclick = action(close, pbox, async () => { await call('perpsClose', { coin: p.coin }); ctx.tab('perps') }, 'Closing…')
+      close.onclick = action(close, pbox, async () => { await call('perpsClose', { coin: p.coin, account: s.address }); ctx.tab('perps') }, 'Closing…')
       return h('div', { class: 'pos', 'data-testid': 'position', 'data-coin': p.coin },
         tokenAvatar(p.coin.split(':').pop(), 32, { hl: p.coin, fetch: true }),
         h('div', { class: 'coin-main' },
@@ -155,11 +155,11 @@ function recoverLink(ctx: Ctx) {
   const b = h('button', { class: 'link-btn', 'data-testid': 'perps-recover' }, icon('refresh', 14), 'Find my accounts') as HTMLButtonElement
   b.onclick = action(b, box, async () => {
     const r = await call('perpsRecover')
-    const found = (r?.added ?? []) as any[]
+    const found = [...(r?.added ?? []).filter((a: any) => a.state === 'open'), ...(r?.reopened ?? [])] as any[]
     if (found.length) ctx.tab('perps')
-    else box.textContent = 'No funded accounts found for this wallet.'
+    else box.textContent = r?.returning?.length ? 'Your last account is being returned: see Transfers in the full terminal.' : 'No funded accounts found for this wallet.'
   }, 'Searching…')
-  return h('div', { class: 'recover' }, b, box)
+  return h('div', { class: 'recover' }, b, h('span', { class: 'muted small' }, 'A search shows the Sotto proxy for Hyperliquid all your one-time accounts together.'), box)
 }
 
 const compact = (n: number) => (n >= 1e9 ? `$${(n / 1e9).toFixed(1)}B` : n >= 1e6 ? `$${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `$${Math.round(n / 1e3)}K` : `$${Math.round(n)}`)

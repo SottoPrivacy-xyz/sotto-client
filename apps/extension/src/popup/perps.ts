@@ -45,7 +45,7 @@ const STAGE_TEXT: Record<string, string> = {
   credited: 'Arrived on Hyperliquid. Setting the account up for trading…', ready: 'Ready to trade', refunded: 'Refunded into your private balance',
   failed: 'Failed: nothing left your private balance', scheduled: 'Waiting for its private send time (harder to link)', sending: 'Sending…',
   sent: 'Sent. The bridge delivers it to Elysium…', arrived: 'Arrived on Elysium. Moving it into your private balance…', done: 'Back in your private balance',
-  retry: 'Not sent yet: use Retry below.', rescued: 'Sent to this transfer\'s backup address (derived from your seed phrase)',
+  retry: 'Not through yet: use Retry below.', rescued: 'Sent to this transfer\'s backup address (derived from your seed phrase)',
 }
 /** stuck transfers: what happened and which button fixes it (the helper is the transfer's own seed-derived address) */
 const REASON_TEXT: Record<string, string> = {
@@ -163,6 +163,9 @@ function fundPanel(st: any, refresh: () => void) {
   return body
 }
 
+/** the account on screen: the wallet refuses when another one is in use by then (another window switched) */
+export const shownAccount = (st: any) => (st.active ? { account: st.active.address } : {})
+
 /** partial return, close everything + end session */
 function returnPanel(st: any, refresh: () => void) {
   const body = h('div', { 'data-testid': 'return-panel' })
@@ -180,29 +183,32 @@ function returnPanel(st: any, refresh: () => void) {
   const max = h('button', { class: 'small', type: 'button', title: 'Everything that is not used as margin', onclick: () => { amt.value = String(Math.floor((main?.withdrawable ?? 0) * 100) / 100) } }, 'Max')
   const ret = h('button', { class: 'full', 'data-testid': 'return-submit' }, 'Return to private balance') as HTMLButtonElement
   ret.onclick = action(ret, box, async () => {
-    const j = await call('perpsReturn', { amount: amt.value, timing: timing.value })
+    const j = await call('perpsReturn', { amount: amt.value, timing: timing.value, ...shownAccount(st) })
     done.textContent = j.stage === 'scheduled' ? `Return of ${Number(j.amount) / 1e6} USDC scheduled (${new Date(j.notBefore).toLocaleTimeString()})` : `Return of ${Number(j.amount) / 1e6} USDC: ${STAGE_TEXT[j.stage] ?? j.stage}`
     refresh()
   }, 'Returning…')
+  const next = st.others?.some((o: any) => o.state === 'open') ? 'Your other open account is used next.' : 'The next funding uses a new account.'
   const ack = h('input', { type: 'checkbox', 'data-testid': 'end-ack' }) as HTMLInputElement
   const end = h('button', { class: 'danger full', 'data-testid': 'end-session', disabled: true }, 'Close everything and end the session') as HTMLButtonElement
   ack.onchange = () => { end.disabled = !ack.checked }
   end.onclick = action(end, box, async () => {
-    const r = await call('perpsEndSession', { timing: timing.value })
-    done.textContent = `Closed ${r.closed} position(s), sold ${r.sold} spot balance(s); ${r.job ? `returning ${Number(r.job.amount) / 1e6} USDC` : 'nothing to return'}. The next funding uses a new account.`
+    const r = await call('perpsEndSession', { timing: timing.value, ...shownAccount(st) })
+    done.textContent = `Closed ${r.closed} position(s), sold ${r.sold} spot balance(s); ${r.job ? `returning ${Number(r.job.amount) / 1e6} USDC` : 'nothing to return'}. ${next}`
     refresh()
   }, 'Closing positions…')
   if (st.active) {
     body.append(
       field('Return part of the balance', h('div', { class: 'row' }, amt, max)), ret,
-      h('label', { class: 'check' }, ack, 'Cancel all orders, close all positions at market, sell spot tokens and return everything. The next funding uses a fresh account.'),
+      h('label', { class: 'check' }, ack, 'Cancel all orders, close all positions at market, sell spot tokens and return everything. ' + next),
       end)
   }
   for (const o of st.others ?? []) {
     const a = h('input', { inputmode: 'decimal', placeholder: 'USDC' }) as HTMLInputElement
     const b = h('button', { class: 'small' }, 'Return') as HTMLButtonElement
     b.onclick = action(b, box, async () => { await call('perpsReturn', { amount: a.value, timing: timing.value, index: o.index }); refresh() })
-    body.append(h('div', { class: 'card inner' }, h('div', { class: 'muted' }, `Account #${o.index} (${o.state}) · ${short(o.address)}`), h('div', { class: 'row' }, a, b)))
+    const use = h('button', { class: 'small', 'data-testid': `use-${o.index}` }, 'Switch to it') as HTMLButtonElement
+    use.onclick = action(use, box, async () => { await call('perpsSelect', { index: o.index }); refresh() })
+    body.append(h('div', { class: 'card inner' }, h('div', { class: 'muted' }, `Account #${o.index} (${o.state}) · ${short(o.address)}${o.worth ? ` · ${usd(o.worth.usd)}, seen ${ago(o.worth.at)}` : ''}`), h('div', { class: 'row' }, a, b, o.state === 'open' ? use : null)))
   }
   body.append(field('When', timing, 'A random delay makes the return harder to link to your trading.'), box, done)
   return body
@@ -225,7 +231,7 @@ function transfersList(st: any, refresh: () => void) {
     return h('div', { class: `job${bad ? ' bad' : ''}`, 'data-testid': 'perps-job', 'data-stage': j.stage },
       h('div', { class: 'row between' }, h('b', null, `${j.kind === 'fund' ? 'Funding' : 'Return'} ${(Number(j.amount) / 1e6).toLocaleString('en-US')} USDC`), h('span', { class: 'muted' }, `#${j.accountIndex} · ${ago(j.createdAt)}`)),
       h('div', { class: 'steps' }, steps.map((t, i) => h('span', { class: i < at ? 'on' : i === at && !bad ? 'now' : '', title: t }, t))),
-      h('div', { class: 'muted' }, STAGE_TEXT[j.stage] ?? j.stage, j.stage === 'scheduled' && j.notBefore ? ` (${new Date(j.notBefore).toLocaleTimeString()})` : ''),
+      h('div', { class: 'muted' }, j.auto ? 'Not sent yet. The wallet tries again by itself; Retry sends it now.' : j.kind === 'return' && j.stage === 'failed' ? 'Nothing was sent' : STAGE_TEXT[j.stage] ?? j.stage, j.stage === 'scheduled' && j.notBefore ? ` (${new Date(j.notBefore).toLocaleTimeString()})` : ''),
       j.reason ? h('div', { class: 'muted warn' }, REASON_TEXT[j.reason] ?? j.reason) : null,
       j.supersededBy ? h('div', { class: 'muted', 'data-testid': 'job-superseded' }, j.retired || (j.actions as string[]).includes('dismiss')
         ? 'Retried, and the retry went through (or this attempt sent nothing): this record can be removed.'
@@ -242,7 +248,7 @@ function positionsTable(s: any, refresh: () => void, compactView = false) {
   const box = errBox()
   const rows = ps.map((p) => {
     const close = h('button', { class: 'small', 'data-testid': `close-${p.coin}` }, 'Close') as HTMLButtonElement
-    close.onclick = action(close, box, async () => { await call('perpsClose', { coin: p.coin }); refresh() })
+    close.onclick = action(close, box, async () => { await call('perpsClose', { coin: p.coin, account: s.address }); refresh() })
     const mark = p.size ? Math.abs(p.positionValue) / p.size : 0
     if (compactView) {
       return h('div', { 'data-testid': 'position', 'data-coin': p.coin },
@@ -292,10 +298,12 @@ function restorePanel(refresh: () => void) {
   const b = h('button', { class: 'small', 'data-testid': 'perps-recover' }, 'Find my accounts') as HTMLButtonElement
   b.onclick = action(b, box, async () => {
     const r = await call('perpsRecover')
-    out.textContent = restoreMsg = r.added.length ? `Found ${r.added.map((a: any) => `#${a.index}${a.state === 'open' ? ' (has funds)' : ''}`).join(', ')}` : 'No other accounts found.'
+    const found = [...r.added, ...(r.reopened ?? []).map((a: any) => ({ ...a, state: 'open' }))]
+    out.textContent = restoreMsg = found.length ? `Found ${found.map((a: any) => `#${a.index}${a.state === 'open' ? ' (has funds)' : ''}`).join(', ')}` : 'No other accounts found.'
+    if (r.returning?.length) out.textContent = restoreMsg += ` Being returned: ${r.returning.map((a: any) => `#${a.index}`).join(', ')}.`
     refresh()
   }, 'Searching…')
-  return h('div', null, h('p', { class: 'muted' }, 'On a new device: find the session accounts you used before (they come from your seed phrase) and add them back.'), b, out, box)
+  return h('div', null, h('p', { class: 'muted' }, 'On a new device: find the session accounts you used before (they come from your seed phrase) and add them back. A search shows the Sotto proxy for Hyperliquid all of them together.'), b, out, box)
 }
 
 // ------------------------------------------------------------------ popup tab
@@ -526,6 +534,7 @@ export function renderPerpsPage(app: HTMLElement, wallet: any) {
           coin: m.coin, side: sideV, type: type.value, size: size.value, sizeIn: unit.value, price: type.value === 'limit' ? price.value : undefined,
           tif: type.value === 'limit' ? tif.value : undefined, reduceOnly: reduce.checked,
           ...(perp ? { leverage: Number(lev.value), marginMode: mode.value, tp: tp.value || undefined, sl: sl.value || undefined } : {}),
+          ...shownAccount(T.st ?? {}),
         })
       } catch (x) {
         if (capError(x)) return
