@@ -23,7 +23,8 @@ import { OrderFormError, parseOrderForm, type DurationField, type OrderForm, typ
 import { denominationsFor, describeOrder, historyReconciler, OrderEngine, OrderError, ORDERS_RUN_NOTE, walletExecutor, walletPriceFeed, type Order, type OrderEvent, type OrderStatus, type OrderWallet } from './orders'
 import { PerpsService, type PerpsJob } from './perps'
 import { HyperEvmBridge } from './hyperEvm'
-import { executePublicSwap, publicQuoteToWire, publicSwapChain, PublicSwapError, quotePublicSwap, type PublicSwapDeps } from './publicSwap'
+import { executePublicSwap, publicQuoteToWire, publicRouteExpect, publicSwapChain, PublicSwapError, quotePublicSwap, type PublicSwapDeps } from './publicSwap'
+import { publicDexVenues } from './publicRoutes'
 import { availability, VaultWalletAdapter, type PrivateEnv, type PrivateProgress } from './privateWallet'
 import type { ActOptions } from './speed'
 import type { DoneAction } from './actions'
@@ -429,14 +430,16 @@ export class SiteConnect {
 
   // ---------------------------------------------------------------- public swaps (publicSwap.ts)
 
-  /** the shared public-swap code over this wallet's network: KyberSwap through the keeper's quote proxy, this RPC */
+  /** the shared public-swap code over this wallet's network: KyberSwap through the keeper's quote proxy, this RPC, and the on-chain DEX routes (Elysium) quoted through this RPC */
   private publicSwapDeps(): PublicSwapDeps {
     const whype = whypeOf(this.d.network)
     if (!whype) throw new PublicSwapError(`No WHYPE on ${this.d.network.name}`, { reason: 'UNAVAILABLE' })
+    const venues = publicDexVenues(this.d.network.chainId)
     return {
       chain: publicSwapChain(this.client),
       whype,
       quoteProxyUrl: this.d.network.perps?.keeperUrl,
+      ...(venues ? { venues } : {}),
       ...(this.d.fetch ? { fetch: this.d.fetch } : {}),
       ...(this.d.now ? { now: this.d.now } : {}),
     }
@@ -460,17 +463,21 @@ export class SiteConnect {
 
   /**
    * Run it from the selected public account (signed here, like unwrapWhype): a fresh quote that must still reach
-   * `minOut` (the minimum the page showed), the exact-amount approval if the allowance is short, then the swap.
-   * Refuses (PublicSwapError, `data.reason`) before signing when the balance or the HYPE for gas is short.
+   * `minOut` (the minimum the page showed) and take the route the page showed (`kind` + `target` of its quote), the
+   * exact-amount approval if the allowance is short, then the swap. Both are required, as in the extension. Refuses
+   * (PublicSwapError, `data.reason`) before signing when the balance or the HYPE for gas is short.
    */
-  async publicSwap(p: { tokenIn: Address | 'native'; tokenOut: Address | 'native'; amountIn: bigint; minOut?: bigint; slippageBps?: number }) {
+  async publicSwap(p: { tokenIn: Address | 'native'; tokenOut: Address | 'native'; amountIn: bigint; minOut: bigint; kind: string; target: string; slippageBps?: number }) {
+    if (typeof p.minOut !== 'bigint' || p.minOut < 0n) throw new PublicSwapError('Get a price for this swap first.', { reason: 'AMOUNT' })
+    const expect = publicRouteExpect(p.kind, p.target)
+    if (!expect) throw new PublicSwapError('Get a price for this swap first.', { reason: 'AMOUNT' })
     const ring = this.ring()
     const from = ring.signer(ring.selected.address)
     const chain = chainOf(this.d.network)
     const wallet = createWalletClient({ account: from, chain, transport: http(this.d.network.rpcUrl) })
     const r = await executePublicSwap(
       { ...this.publicSwapDeps(), send: (tx) => wallet.sendTransaction({ account: from, chain, ...tx }) },
-      { ...p, account: from.address },
+      { tokenIn: p.tokenIn, tokenOut: p.tokenOut, amountIn: p.amountIn, minOut: p.minOut, expect, ...(p.slippageBps !== undefined ? { slippageBps: p.slippageBps } : {}), account: from.address },
     )
     return { hash: r.hash, ...(r.approveHash ? { approveHash: r.approveHash } : {}), amountIn: r.amountIn.toString(), amountOut: r.amountOut.toString(), minOut: r.minOut.toString() }
   }

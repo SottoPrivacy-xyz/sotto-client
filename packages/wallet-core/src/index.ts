@@ -22,5 +22,6 @@ export * from './siteConnect'
 export * from './walletSet'
 export * from './orders'
 export * from './publicSwap'
+export * from './publicRoutes'
 // the order form parser (parseAmount there is the form's; connect.ts exports its own)
 export { parseOrderForm, parsePrice, parseDuration, parseCount, parseAmount as parseOrderAmount, OrderFormError, type OrderForm, type OrderFormKind, type DurationUnit, type DurationField, type FormContext } from './orderForm'

@@ -148,7 +148,7 @@ const handlers: Record<string, (a: any) => unknown> = {
     const out = (Number(a.amount) * price(String(a.tokenIn))) / price(String(a.tokenOut))
     const amountOut = BigInt(Math.floor(out * 1e6)) * 10n ** BigInt((t?.decimals ?? 18) - 6)
     return {
-      kind: 'kyber', amountIn: '0', amountOut: String(amountOut), minOut: String((amountOut * 97n) / 100n), slippageBps: 300, route: 'KyberSwap (uniswap-v3)',
+      kind: 'kyber', target: '0x6131B5fae19EA4f9D964eAc0408E4408b66337b5', amountIn: '0', amountOut: String(amountOut), minOut: String((amountOut * 97n) / 100n), slippageBps: 300, route: 'KyberSwap (uniswap-v3)',
       needsApproval: a.tokenIn !== 'native', balance: '0', nativeBalance: '0', gasCostWei: String(4n * 10n ** 14n), problem: null, quotedAt: Date.now(),
     }
   },

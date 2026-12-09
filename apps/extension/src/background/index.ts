@@ -12,7 +12,8 @@ import { buildPortfolio, priceBook, type BalanceIn } from '@sotto/wallet-core/po
 import { planHlSpotBuy } from '@sotto/wallet-core/hlSpot'
 import { HyperEvmBridge } from '@sotto/wallet-core/hyperEvm'
 import { QuoteWatches } from '@sotto/wallet-core/speed'
-import { executePublicSwap, publicQuoteToWire, publicSwapChain, quotePublicSwap, type PublicSwapDeps } from '@sotto/wallet-core/publicSwap'
+import { executePublicSwap, publicQuoteToWire, publicRouteExpect, publicSwapChain, quotePublicSwap, type PublicSwapDeps } from '@sotto/wallet-core/publicSwap'
+import { publicDexVenues } from '@sotto/wallet-core/publicRoutes'
 import { chromeLocal, chromeSession } from './storage'
 import { Permissions, normalizeOrigin } from './permissions'
 import { handleRequest, type ProviderBackend, type TxParams } from './provider'
@@ -722,11 +723,12 @@ function tokenAddress(n: NetworkConfig, v: unknown): Address {
 }
 /** a public swap's side as the popup sends it: 'native' (HYPE) or a token address (WHYPE stays WHYPE here) */
 const publicSide = (v: unknown): Address | 'native' => (v === 'native' ? 'native' : getAddress(String(v ?? '')))
-/** the shared public-swap code over this network: its RPC, its WHYPE, KyberSwap through the keeper's quote proxy */
+/** the shared public-swap code over this network: its RPC, its WHYPE, KyberSwap through the keeper's quote proxy, and the on-chain DEX routes (Elysium) quoted through its RPC */
 function publicSwapDeps(n: NetworkConfig): PublicSwapDeps {
   const w = n.private?.deployment?.WHYPE
   if (!w) throw new Error('no WHYPE on this network')
-  return { chain: publicSwapChain(clientFor(n.chainId)), whype: getAddress(String(w)), quoteProxyUrl: perpsEnv(n).keeperUrl }
+  const venues = publicDexVenues(n.chainId)
+  return { chain: publicSwapChain(clientFor(n.chainId)), whype: getAddress(String(w)), quoteProxyUrl: perpsEnv(n).keeperUrl, ...(venues ? { venues } : {}) }
 }
 async function decimalsOf(n: NetworkConfig, token: Address): Promise<number> {
   const k = catalogFor(n.chainId, n.private?.deployment).find((t) => t.address !== 'native' && t.address.toLowerCase() === token.toLowerCase())
@@ -1386,6 +1388,9 @@ const ui: Record<string, (a: any) => Promise<unknown>> = {
     const amount = parseUnits(String(a.amount), Number(a.decimals ?? 18))
     const minOut = typeof a.minOut === 'string' && /^\d{1,78}$/.test(a.minOut) ? BigInt(a.minOut) : undefined
     if (minOut === undefined) throw new Error('Get a price for this swap first.')
+    // the route the popup showed (source + router, the approval's spender): a fresh quote on another one is refused
+    const expect = publicRouteExpect(a.kind, a.target)
+    if (!expect) throw new Error('Get a price for this swap first.')
     const from = keyring.signer(keyring.selected.address)
     const chain = chainOf(n)
     const wallet = createWalletClient({ account: from, chain, transport: http(n.rpcUrl) })
@@ -1394,7 +1399,7 @@ const ui: Record<string, (a: any) => Promise<unknown>> = {
     try {
       const r = await keepAlive(() => executePublicSwap(
         { ...publicSwapDeps(n), send: (tx) => wallet.sendTransaction({ account: from, chain, ...tx }) },
-        { account: from.address, tokenIn: tin, tokenOut: tout, amountIn: amount, minOut, slippageBps: POPUP_SLIPPAGE_BPS },
+        { account: from.address, tokenIn: tin, tokenOut: tout, amountIn: amount, minOut, expect, slippageBps: POPUP_SLIPPAGE_BPS },
       ))
       await logActivity({ kind: 'swap', title: `Swapped ${String(a.symbolIn ?? '')} → ${String(a.symbolOut ?? '')}`.trim(), detail: 'from your public address', amount: `-${a.amount}`, status: 'confirmed', private: false, hash: r.hash })
       return { hash: r.hash, approveHash: r.approveHash ?? null, amountOut: r.amountOut.toString(), minOut: r.minOut.toString() }

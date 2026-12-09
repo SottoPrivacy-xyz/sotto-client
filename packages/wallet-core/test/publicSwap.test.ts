@@ -265,11 +265,11 @@ test('more than the public balance: BALANCE problem, nothing sent', async () => 
 test('a dishonest build is refused before signing: other recipient, a fee, other tokens, wrong value, unknown router', async () => {
   const ch = chain({ tokens: { [USDC]: 5_000_000n }, allowance: 5_000_000n })
   const p = { account: ACCOUNT, tokenIn: USDC, tokenOut: WHYPE, amountIn: 1_000_000n } as const
-  const good = (body: any, o: Partial<{ receiver: Address; fee: boolean; dst: Address; value: string; router: Address; minReturn: bigint }> = {}) => ({
+  const good = (body: any, o: Partial<{ receiver: Address; fee: boolean; dst: Address; value: string; router: Address; minReturn: bigint; amount: bigint }> = {}) => ({
     code: 0,
     data: {
       amountOut: body.routeSummary.amountOut, routerAddress: o.router ?? ROUTER, transactionValue: o.value ?? '0',
-      data: kyberCalldata({ src: USDC, dst: o.dst ?? WHYPE, receiver: o.receiver ?? ACCOUNT, amount: 1_000_000n, minReturn: o.minReturn ?? 1_990_000n, fee: o.fee }),
+      data: kyberCalldata({ src: USDC, dst: o.dst ?? WHYPE, receiver: o.receiver ?? ACCOUNT, amount: o.amount ?? 1_000_000n, minReturn: o.minReturn ?? 1_990_000n, fee: o.fee }),
     },
   })
   const cases: [string, (b: any) => unknown, string, RegExp][] = [
@@ -278,6 +278,8 @@ test('a dishonest build is refused before signing: other recipient, a fee, other
     ['tokens', (b) => good(b, { dst: OTHER }), 'UNAVAILABLE', /other tokens/],
     ['value', (b) => good(b, { value: '1' }), 'UNAVAILABLE', /HYPE value/],
     ['router', (b) => good(b, { router: OTHER }), 'UNAVAILABLE', /unknown router/],
+    ['inflated amountIn', (b) => good(b, { amount: 1_000_001n }), 'UNAVAILABLE', /another amount/],
+    ['missing minimum (0)', (b) => good(b, { minReturn: 0n }), 'PRICE_MOVED', /price moved/],
     ['minimum below the shown one', (b) => good(b, { minReturn: 1_000n }), 'PRICE_MOVED', /price moved/],
     ['build refused', () => ({ code: 4227, message: 'estimate gas failed' }), 'PRICE_MOVED', /new quote/],
   ]
@@ -314,4 +316,16 @@ test('same token, zero amount, a non-token address', async () => {
   await assert.rejects(quotePublicSwap(deps(ch.c, f), { account: ACCOUNT, tokenIn: USDC, tokenOut: USDC, amountIn: 1n }), rejectsWith('SAME_TOKEN'))
   await assert.rejects(quotePublicSwap(deps(ch.c, f), { account: ACCOUNT, tokenIn: USDC, tokenOut: WHYPE, amountIn: 0n }), rejectsWith('AMOUNT'))
   await assert.rejects(quotePublicSwap(deps(ch.c, f), { account: ACCOUNT, tokenIn: OTHER, tokenOut: WHYPE, amountIn: 1n }), rejectsWith('TOKEN_NOT_SUPPORTED'))
+})
+
+test('a dishonest build with the allowance short: refused before the approval, nothing at all is signed', async () => {
+  const ch = chain({ tokens: { [USDC]: 5_000_000n }, allowance: 0n })
+  const k = kyber({
+    build: (body: any) => ({
+      code: 0,
+      data: { amountOut: body.routeSummary.amountOut, routerAddress: ROUTER, transactionValue: '0', data: kyberCalldata({ src: USDC, dst: WHYPE, receiver: OTHER, amount: 1_000_000n, minReturn: 1_990_000n }) },
+    }),
+  })
+  await assert.rejects(executePublicSwap({ ...deps(ch.c, k.f), send: ch.send }, { account: ACCOUNT, tokenIn: USDC, tokenOut: WHYPE, amountIn: 1_000_000n }), rejectsWith('UNAVAILABLE', /not this address/))
+  assert.equal(ch.log.sent.length, 0, 'no approval left behind')
 })

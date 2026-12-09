@@ -8,7 +8,8 @@
  * The token picker searches by name, symbol or 0x address; every entry carries its tag (Main, Meme, Hyperliquid spot…).
  *
  * Elysium also swaps FROM THE PUBLIC ADDRESS (From: Public): tokens that were never made private, swapped by the
- * public account itself (wallet-core publicSwap.ts: KyberSwap like private swaps, HYPE ⇄ WHYPE 1:1). Public on chain.
+ * public account itself (wallet-core publicSwap.ts: KyberSwap like private swaps, or a direct on-chain DEX route when it
+ * gives more, HYPE ⇄ WHYPE 1:1). Public on chain.
  */
 import { isAddress } from 'viem'
 import { h, call, errBox, setErr, action, type Child } from './dom'
@@ -67,7 +68,7 @@ export function swapPage(ctx: Ctx, preset?: { dest?: Dest; to?: Tok }) {
     let fromAcct: FromAcct = 'private'
     const isPublic = () => dest === 'elysium' && fromAcct === 'public'
     /** the From: Public quote on screen: the swap keeps to its minimum */
-    let pubShown: { key: string; minOut: string; at: number } | null = null
+    let pubShown: { key: string; minOut: string; kind: string; target: string; at: number } | null = null
     let from: any = null
     let to: Tok | null = preset?.to ?? null
     let recipientMode: 'fresh' | 'own' = 'fresh'
@@ -205,13 +206,15 @@ export function swapPage(ctx: Ctx, preset?: { dest?: Dest; to?: Tok }) {
     const publicKey = (f: ReturnType<typeof publicForm>) => `public:${f.tokenIn}:${f.tokenOut}:${f.amount}`
     const showPublic = (key: string, q: any) => {
       const dec = to?.decimals ?? 18
-      pubShown = q.problem ? null : { key, minOut: q.minOut, at: Date.now() }
+      pubShown = q.problem ? null : { key, minOut: q.minOut, kind: q.kind, target: q.target, at: Date.now() }
       toAmt.textContent = amount(BigInt(q.amountOut), dec)
-      toSub.textContent = q.kind === 'kyber' ? `at least ${amount(BigInt(q.minOut), dec)} · via ${q.route} · no Sotto fee` : `${q.route} · no fee`
+      // a routed swap (KyberSwap or an on-chain DEX route): its minimum and its source; wrap / unwrap: 1:1
+      const routed = q.kind === 'kyber' || q.kind === 'dex'
+      toSub.textContent = routed ? `at least ${amount(BigInt(q.minOut), dec)} · via ${q.route} · no Sotto fee` : `${q.route} · no fee`
       plan.replaceChildren(stepList([
         ...(q.needsApproval ? [['Approval first', `exactly ${amt.value.trim()} ${from?.symbol ?? ''} for the router`] as [string, string]] : []),
         ['Network fee', `up to ${amount(BigInt(q.gasCostWei), 18)} HYPE from your public address`],
-        ...(q.kind === 'kyber' ? [['Slippage', `${q.slippageBps / 100}%`] as [string, string]] : []),
+        ...(routed ? [['Slippage', `${q.slippageBps / 100}%`] as [string, string]] : []),
       ]), ...(q.problem ? [h('div', { class: 'warnline', 'data-testid': `swap-public-${q.problem.reason}` }, icon('alert', 16), h('span', null, q.problem.message))] : []))
     }
     /** new numbers for the same form (it stayed open, or they did not hold any more); the old ones stay until they are there */
@@ -308,7 +311,8 @@ export function swapPage(ctx: Ctx, preset?: { dest?: Dest; to?: Tok }) {
           if (!loading) void quote()
           throw new Error(`${loading ? 'The price is still loading' : 'There is no price for this swap that can go out now'}. Check the amounts when they appear, then click again.`)
         }
-        const r = await call('publicSwap', { ...form, minOut: seen.minOut, symbolIn: from.symbol, symbolOut: to.symbol }).catch((e) => {
+        // the route on screen too (source + router): a fresh quote that switched is refused, not signed
+        const r = await call('publicSwap', { ...form, minOut: seen.minOut, kind: seen.kind, target: seen.target, symbolIn: from.symbol, symbolOut: to.symbol }).catch((e) => {
           void quote()
           throw e
         })
