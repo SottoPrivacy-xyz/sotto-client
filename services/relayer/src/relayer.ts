@@ -822,8 +822,10 @@ export function createRelayer(deps: RelayerDeps) {
       console.error('a send timed out or failed over and could not be confirmed yet: watching the original transaction (never re-signed)')
       hash = h
     }
+    // sent: from here on nothing is awaited and nothing may throw, or the caller would answer "refused" and release the
+    // notes of a transaction that lands
     // debit the cached balance by the worst case at once; the background refresh corrects it
-    if (balCache) balCache = { v: balCache.v - tx.gas * (await gasPrice()) * SIM_GAS_PRICE_FACTOR - (tx.value ?? 0n), t: balCache.t }
+    if (balCache) balCache = { v: balCache.v - tx.gas * (gasPriceCache?.v ?? 0n) * SIM_GAS_PRICE_FACTOR - (tx.value ?? 0n), t: balCache.t }
     // a send may have taken the balance below RELAYER_MIN_GAS_HYPE: top up in the background (never awaited here)
     refreshBalance().then(checkGas, () => {})
     return hash
@@ -1201,7 +1203,11 @@ export function createRelayer(deps: RelayerDeps) {
     const hash = await serial(o.priority, () => sendTx({ to: o.to, data: o.data, gas: o.limit }))
     o.claim.sent = true
     o.trace.sent = Date.now()
-    watch(o.metric, o.trace, hash, o.claim)
+    try {
+      watch(o.metric, o.trace, hash, o.claim)
+    } catch (e) {
+      console.error(`watching a sent transaction failed: ${logSafeErrorText(e)}`)
+    }
     return hash
   }
   async function withClaim<T>(c: Claim, fn: () => Promise<T>): Promise<T> {
@@ -1236,13 +1242,14 @@ export function createRelayer(deps: RelayerDeps) {
       const { paid, unpriced } = await vaultPaid(ext)
       const cost = await vaultCostHype(drop ? 'withdraw_gas' : kind)
       if (paid * 10n < cost * 9n) throw feeTooLow(cost, paid, unpriced)
+      // read before the send: an error after it would answer "refused" for a withdrawal that lands
+      const amount = drop ? await gasDropWei() : 0n
       // swaps first: a private trade must not wait behind transfers / withdrawals / background consolidations
       const hash = await submit({
         metric: kind, priority: kind === 'swap', to: VAULT, data, abi: vaultAbi, limit, claim: c, trace: tr, paid, unpriced,
         floor: async (used) => withMargin(used * (await gasPrice())) + (drop ? await gasDropCost() : 0n),
       })
       if (!drop) return { hash }
-      const amount = await gasDropWei()
       const p = sendGasDrop(ext.recipient, hash, amount).finally(() => drops.delete(p))
       drops.add(p)
       return { hash, gasDrop: amount.toString() }

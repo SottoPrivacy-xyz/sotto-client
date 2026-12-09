@@ -524,3 +524,34 @@ test('review 3 I-11: /v1/metrics shows only the count of a kind below RELAY_METR
   await s.close()
   assert.deepEqual(m.kinds.transfer, { n: 3 })
 })
+
+test('the RPC accepts the transaction and then stops answering: the request still answers with its hash and the notes stay in flight', async () => {
+  for (const drop of [false, true]) {
+    const { relayer, log, raw } = setup({ includeAfterMs: 300 })
+    await relayer.start()
+    relayer.stop()
+    const { request, getGasPrice, getBalance } = raw
+    const realNow = Date.now
+    raw.request = async (a) => {
+      const r = await request(a)
+      if (a.method === 'eth_sendRawTransaction') {
+        // it stays silent for longer than the cached gas price may be used
+        Date.now = () => realNow() + 60_000
+        raw.getGasPrice = raw.getBalance = async () => { throw new Error('rpc down') }
+      }
+      return r
+    }
+    try {
+      const b = drop ? body({ extAmount: -(10n ** 18n), gasFee: 10n ** 18n, gasDrop: true }) : body()
+      const r = await relayer.vaultTransact(b)
+      assert.equal(log.sent.length, 1)
+      assert.match(r.hash, /^0x[0-9a-f]{64}$/)
+      assert.equal(!!r.gasDrop, drop)
+      await assert.rejects(relayer.vaultTransact(b), /already being relayed/)
+    } finally {
+      Date.now = realNow
+      Object.assign(raw, { request, getGasPrice, getBalance })
+    }
+    await relayer.idle()
+  }
+})
