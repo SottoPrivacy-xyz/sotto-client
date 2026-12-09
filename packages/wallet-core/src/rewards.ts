@@ -3,8 +3,10 @@
  *
  * Tasks give POINTS. The progress bar fills with points; three stations sit at point thresholds (levels 0, 1, 2).
  * Reaching a station unlocks a claim there: the `SottoRewards` contract pays that station's HYPE to the user's public
- * address, ONE claim per address in total (claim early for less, or keep going for more). Points are local only: not a
- * token, never sent anywhere. Everything to tune lives in REWARDS_CONFIG.
+ * address. Since `SottoRewardsV3` EACH station can be claimed once per address, at its full amount, in any order (a
+ * station already claimed in the earlier V1 / V2 pool stays claimed). Claiming never resets or stops the points: they
+ * keep counting on the device, per wallet / account, and do not depend on which pool contract is live. Points are local
+ * only: not a token, never sent anywhere. Everything to tune lives in REWARDS_CONFIG.
  *
  * One-off tasks give their points when done; volume tasks give points as USD volume accrues (capped). Finished wallet
  * actions (`DoneAction`, actions.ts) move counters kept ON THIS DEVICE.
@@ -18,7 +20,7 @@
  *  - the only on-chain trace is the claim transaction itself, from the public address the user chooses.
  *
  * The contract does not check tasks (nothing outside the device can see them): the bar is the product's guide, not a
- * proof. What the contract (`SottoRewardsV2`) does check is an attestation: the site's route POST /api/rewards/attest
+ * proof. What the contract (`SottoRewardsV3`, like V2) does check is an attestation: the site's route POST /api/rewards/attest
  * signs (claimant, level, deadline) only when the claiming address ITSELF deposited at least the station's USD
  * threshold into the Sotto vault (public `Shielded` events). Asking for it sends the site the claiming address and the
  * level, nothing else (no points, no tasks).
@@ -323,7 +325,10 @@ export class RewardBook {
 
 // ------------------------------------------------------------------ the contract (user side)
 
-/** the user-facing part of `SottoRewardsV2` (the full ABI lives with the site's config) */
+/**
+ * the user-facing part of `SottoRewardsV3` (the full ABI lives with the site's config). `claims(user)` is V3 only (the
+ * per-station view); every other entry is also on V2 / V1 with the same signature.
+ */
 export const REWARDS_USER_ABI = parseAbi([
   'function LEVELS() view returns (uint8)',
   'function levelAmount(uint8 level) view returns (uint256)',
@@ -333,6 +338,7 @@ export const REWARDS_USER_ABI = parseAbi([
   'function owedTo(address user) view returns (uint256)',
   'function claimState(address user, uint8 level) view returns (uint8)',
   'function claimedLevel(address user) view returns (bool claimed, uint8 level)',
+  'function claims(address user) view returns (uint8[3])',
   'function queuePosition(address user, uint8 level) view returns (uint256)',
   'function queueLength() view returns (uint256)',
   'function signer() view returns (address)',
@@ -341,8 +347,38 @@ export const REWARDS_USER_ABI = parseAbi([
   'function withdrawOwed()',
 ])
 
-/** claimState values */
-export const CLAIM_STATE = { none: 0, queued: 1, paid: 2, owed: 3 } as const
+/** claimState values; `claimedEarlier` (4) only in `claims(user)`: the station was claimed in an earlier pool (V1 / V2) */
+export const CLAIM_STATE = { none: 0, queued: 1, paid: 2, owed: 3, claimedEarlier: 4 } as const
+
+/**
+ * One station's claim state for the UIs: none (claimable once reached), queued / paid / owed (claimed in the live
+ * pool), earlier (claimed in an earlier pool: V3 counts it as claimed), closed (the live pool is still V2, one claim per
+ * address, and the address claimed another station).
+ */
+export type StationClaimPhase = 'none' | 'queued' | 'paid' | 'owed' | 'earlier' | 'closed'
+
+/** a `claims(user)` / claimState entry as a phase; anything unknown reads as 'none' */
+export function stationClaimPhase(state: number): StationClaimPhase {
+  switch (state) {
+    case CLAIM_STATE.queued: return 'queued'
+    case CLAIM_STATE.paid: return 'paid'
+    case CLAIM_STATE.owed: return 'owed'
+    case CLAIM_STATE.claimedEarlier: return 'earlier'
+    default: return 'none'
+  }
+}
+
+/**
+ * The three stations' phases from a pool's reads. `claims` = V3's `claims(user)` (null on a V2 pool: there the one
+ * claim per address, from `claimedLevel`, closes the other stations).
+ */
+export function stationClaimPhases(o: { claims: readonly number[] | null; claimedLevel: readonly [boolean, number]; claimState: readonly number[] }): StationClaimPhase[] {
+  return [0, 1, 2].map((level) => {
+    if (o.claims) return stationClaimPhase(Number(o.claims[level]))
+    if (!o.claimedLevel[0]) return 'none'
+    return Number(o.claimedLevel[1]) === level ? stationClaimPhase(Number(o.claimState[level])) : 'closed'
+  })
+}
 
 /** the signer's attestation for one claim (from POST /api/rewards/attest) */
 export interface RewardAttestation {
@@ -396,7 +432,7 @@ export function attestRefusalMessage(r: { level: RewardLevel; reason: AttestRefu
     case 'low-deposit':
       return `${station} needs ${usdWhole(r.requiredCents)} deposited from this address; you have ${usdWhole(r.depositedCents)}.`
     case 'claimed':
-      return 'This address has already claimed.'
+      return `This address has already claimed ${station.toLowerCase()}.`
     case 'paused':
       return 'Claims are paused.'
     case 'level-disabled':
@@ -435,7 +471,7 @@ export function parseAttestResult(x: unknown): AttestResult | null {
  * Ask the site to sign a claim for `address` at `level`, with the claim button's Turnstile token (the route refuses
  * without a fresh one). `base` = the site's origin ('' on the site itself). Resolves
  * with the signed attestation, or rejects with an Error whose message is the plain sentence to show (a refusal: too
- * little deposited, already claimed, …; or the route being unreachable).
+ * little deposited, this station already claimed, …; or the route being unreachable).
  */
 export async function requestRewardAttestation(
   base: string,

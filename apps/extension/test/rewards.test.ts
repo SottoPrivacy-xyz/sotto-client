@@ -21,8 +21,8 @@ const MEME = '0x1111111111111111111111111111111111111111' as Address
 const OWN = '0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266'
 const NET = { chainId: 31337, name: 'Local', rpcUrl: 'http://127.0.0.1:1', currency: { name: 'HYPE', symbol: 'HYPE', decimals: 18 }, tokens: [], private: { deployment: { WHYPE, USDC } } } as unknown as NetworkConfig
 
-function setup() {
-  const state: { selected: number; rewards?: Record<string, string> } = { selected: 0 }
+function setup(o: { state?: { selected: number; rewards?: Record<string, string> }; net?: NetworkConfig } = {}) {
+  const state: { selected: number; rewards?: Record<string, string> } = o.state ?? { selected: 0 }
   const keyring = {
     unlocked: true,
     state,
@@ -33,7 +33,7 @@ function setup() {
   }
   const r = extensionRewards({
     keyring,
-    uiNetwork: async () => NET,
+    uiNetwork: async () => o.net ?? NET,
     // $40 per HYPE, $1 per USDC, MEME: 1/1000 HYPE
     usd: async (token, amount) => (token === USDC ? Number(amount) / 1e6 : token === WHYPE ? (Number(amount) / 1e18) * 40 : (Number(amount) / 1e18) * 0.04),
     tokenAddress: (_n, v) => (String(v).toUpperCase() === 'HYPE' || String(v).toUpperCase() === 'WHYPE' || v === 'native' ? WHYPE : (v as Address)),
@@ -109,6 +109,46 @@ test('progress is per account, inside the (encrypted) keyring state; locked = no
   await assert.rejects(() => x.r.ui.rewardsStatus())
 })
 
+test('points survive a pool-address change (V2 -> V3): rewards[account] is never keyed, reset or moved by the pool', async () => {
+  const withPool = (rewards: string) => ({ ...NET, private: { deployment: { WHYPE, USDC, rewards } } }) as unknown as NetworkConfig
+  const V2 = '0xd669388661Ff296DB558b1CE51f85D776AF95dbC'
+  const V3 = '0x36C02dA8a0983159322a80FFE9F24b1acfF8B570'
+  const before = setup({ net: withPool(V2) })
+  await before.ui('shield', { token: 'USDC', amount: '5' })
+  await before.ui('sendPrivate', { token: USDC, amount: '2', decimals: 6, to: 'sotto1abc' })
+  await before.ui('swapPrivate', { tokenIn: 'HYPE', tokenOut: USDC, amount: '1.5', decimals: 18 })
+  await settle()
+  const s1 = await before.r.ui.rewardsStatus()
+  assert.ok(s1.points > 100)
+  assert.equal(rewardsPool(withPool(V2)), V2)
+  const stored = JSON.stringify(before.state.rewards)
+  // the extension updated to a build whose deployment names V3: same keyring state, new pool
+  const after = setup({ state: before.state, net: withPool(V3) })
+  assert.equal(rewardsPool(withPool(V3)), V3)
+  assert.deepEqual(await after.r.ui.rewardsStatus(), s1, 'same points and tasks with the new pool')
+  assert.equal(JSON.stringify(after.state.rewards), stored, 'nothing rewritten, moved or cleared')
+  assert.deepEqual(Object.keys(after.state.rewards ?? {}), ['0'], 'keyed by account only')
+  assert.ok(!stored.toLowerCase().includes(V2.slice(2).toLowerCase()), 'no pool address in the record')
+  // and it keeps counting
+  await after.ui('shield', { token: 'USDC', amount: '5' })
+  await settle()
+  assert.ok((await after.r.ui.rewardsStatus()).points >= s1.points)
+  // the source: the record's key is the account; the pool is read only for the chain view and withdrawOwed
+  const bg = readFileSync(join(import.meta.dirname, '../src/background/rewards.ts'), 'utf8')
+  assert.match(bg, /x\.rewards = \{ \.\.\.\(x\.rewards \?\? \{\}\), \[account\]: v \}/)
+  assert.doesNotMatch(bg, /rewards\s*=\s*\{\s*\}|delete [a-z.]*rewards/, 'no path clears the records')
+})
+
+test('the Rewards tab shows each station on its own (V3); no "one claim per wallet" copy left', () => {
+  const tab = readFileSync(join(import.meta.dirname, '../src/popup/rewards.ts'), 'utf8')
+  assert.doesNotMatch(tab, /One claim per wallet/)
+  assert.match(tab, /Each station can be claimed once per address/)
+  for (const state of ['queued', 'paid', 'owed', 'earlier', 'not-reached', 'claimable']) assert.match(tab, new RegExp(`row\\('${state}'`), state)
+  const bg = readFileSync(join(import.meta.dirname, '../src/background/rewards.ts'), 'utf8')
+  assert.match(bg, /r<readonly number\[\]>\('claims', \[who\]\)/, 'V3 per-station view')
+  assert.match(bg, /stationClaimPhases\(/)
+})
+
 test('sotto_rewards is an add-on method of the Sotto Connect backend; the pool address comes from the deployment', async () => {
   const x = setup()
   assert.deepEqual(Object.keys(x.r.connectExtras.extraMethods), ['sotto_rewards'])
@@ -121,7 +161,7 @@ test('sotto_rewards is an add-on method of the Sotto Connect backend; the pool a
   assert.equal((await x.r.ui.rewardsChain()).pool, null)
 })
 
-test('V2: the extension cannot claim by itself; the Rewards tab sends the user to the site (attestation + human check there)', () => {
+test('V2 / V3: the extension cannot claim by itself; the Rewards tab sends the user to the site (attestation + human check there)', () => {
   const x = setup()
   assert.deepEqual(Object.keys(x.r.ui).sort(), ['rewardsChain', 'rewardsStatus', 'rewardsWithdrawOwed'])
   const tab = readFileSync(join(import.meta.dirname, '../src/popup/rewards.ts'), 'utf8')

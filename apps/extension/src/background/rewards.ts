@@ -3,18 +3,20 @@
  * default off: then nothing here is bundled and the build fails on any trace of it).
  *
  * Progress lives in the keyring's ENCRYPTED state (the same place as the Activity list), one record per account of
- * each wallet: points, counts and USD sums only, readable only while unlocked, never sent anywhere. Every action made
- * with the extension also counts toward "Use the extension".
+ * each wallet (`rewards[account]`): points, counts and USD sums only, readable only while unlocked, never sent anywhere.
+ * It is never keyed by, reset by or migrated with the pool contract: a new pool (V2 -> V3) keeps every point. Every
+ * action made with the extension also counts toward "Use the extension".
  *
  * The official site reads it with `sotto_rewards` (Sotto Connect; connected + balances shared, like the balances).
  * The popup's Rewards tab reads it and the pool's public state. CLAIMING happens on the site (owner rule 2026-12-02,
- * after a bot drained the V1 pool): `SottoRewardsV2` pays only with the site's attestation, which needs a Turnstile
- * check in a page of sottoprivacy.xyz and deposits from the claiming address. The tab opens /app/rewards; there the
- * extension's account signs the claim like any browser wallet. Withdrawing a failed payout (`withdrawOwed`) needs no
- * attestation and stays here.
+ * after a bot drained the V1 pool): the pool (`SottoRewardsV3`, like V2) pays only with the site's attestation, which
+ * needs a Turnstile check in a page of sottoprivacy.xyz and deposits from the claiming address. The tab opens
+ * /app/rewards; there the extension's account signs the claim like any browser wallet. Withdrawing a failed payout
+ * (`withdrawOwed`) needs no attestation and stays here. The tab shows each station's own state (V3: each station once
+ * per address; `claims(user)`, 4 = claimed in the earlier pool).
  */
 import { createPublicClient, createWalletClient, defineChain, getAddress, http, parseUnits, zeroAddress, type Address, type Hex } from 'viem'
-import { RewardBook, REWARDS_USER_ABI, rewardsConnectMethods, withdrawOwedCalldata } from '@sotto/wallet-core/rewards'
+import { RewardBook, REWARDS_USER_ABI, rewardsConnectMethods, stationClaimPhases, withdrawOwedCalldata, type StationClaimPhase } from '@sotto/wallet-core/rewards'
 import type { DoneAction } from '@sotto/wallet-core/actions'
 import type { ConnectBackend } from '@sotto/wallet-core/connect'
 import type { NetworkConfig } from '../shared/networks'
@@ -43,6 +45,13 @@ export interface ExtensionRewardsDeps {
 }
 
 type RewardsState = { rewards?: Record<string, string> }
+
+/** one station's claim for the popup: its phase and, while queued, its position (1 = next) */
+export interface StationClaimRow {
+  level: number
+  phase: StationClaimPhase
+  position: string
+}
 
 /** the pool's address on a network (deployment file key `rewards`), or null */
 export const rewardsPool = (n: NetworkConfig): Address | null => {
@@ -89,20 +98,25 @@ export function extensionRewards(d: ExtensionRewardsDeps) {
     const c = createPublicClient({ chain: chainOf(n), transport: http(n.rpcUrl) })
     const r = <T>(functionName: string, args: readonly unknown[] = []) =>
       c.readContract({ address: pool, abi: REWARDS_USER_ABI, functionName, args } as Parameters<typeof c.readContract>[0]) as Promise<T>
-    const [a0, a1, a2, paused, available, queued, queueLength, [claimed, level], gas] = await Promise.all([
+    const [a0, a1, a2, paused, available, queued, queueLength, claimedLevel, gas] = await Promise.all([
       r<bigint>('levelAmount', [0]), r<bigint>('levelAmount', [1]), r<bigint>('levelAmount', [2]), r<boolean>('paused'), r<bigint>('available'),
       r<bigint>('owed'), r<bigint>('queueLength'), r<readonly [boolean, number]>('claimedLevel', [who]), c.getBalance({ address: who }),
     ])
-    // V2 only (the old pool has no thresholds): USD cents of own deposits per station
-    const mins = await r<readonly bigint[]>('minDepositsCents').catch(() => null)
-    let claim: { level: number; state: number; position: string } | null = null
-    if (claimed) {
-      const [state, position] = await Promise.all([r<number>('claimState', [who, level]), r<bigint>('queuePosition', [who, level])])
-      claim = { level, state: Number(state), position: position.toString() }
-    }
+    // V2 / V3 (the V1 pool has no thresholds): USD cents of own deposits per station; V3 only: the per-station view
+    const [mins, perStation] = await Promise.all([
+      r<readonly bigint[]>('minDepositsCents').catch(() => null),
+      r<readonly number[]>('claims', [who]).catch(() => null),
+    ])
+    const levels = [0, 1, 2] as const
+    const [states, positions] = await Promise.all([
+      perStation ? Promise.resolve(null) : Promise.all(levels.map((l) => r<number>('claimState', [who, l]))),
+      Promise.all(levels.map((l) => r<bigint>('queuePosition', [who, l]))),
+    ])
+    const phases = stationClaimPhases({ claims: perStation ? perStation.map(Number) : null, claimedLevel, claimState: (states ?? [0, 0, 0]).map(Number) })
+    const claims: StationClaimRow[] = levels.map((l) => ({ level: l, phase: phases[l] ?? 'none', position: phases[l] === 'queued' ? positions[l].toString() : '0' }))
     return {
       pool, address: who, amounts: [a0, a1, a2].map(String), paused, available: available.toString(), queued: queued.toString(),
-      queueLength: queueLength.toString(), claim, gas: gas.toString(),
+      queueLength: queueLength.toString(), claims, perStation: !!perStation, gas: gas.toString(),
       minDepositsCents: mins ? mins.map((m) => Number(m)) : null,
     }
   }

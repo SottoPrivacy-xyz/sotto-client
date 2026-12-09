@@ -1,11 +1,12 @@
 /**
  * The Rewards tab (only with `--rewards`, build.ts `__REWARDS__`): points for using the wallet privately, counted on
  * this device (wallet-core rewards.ts, the background's encrypted keyring state); three stations at point thresholds;
- * one claim of HYPE per address at a reached station. The claim itself is made on sottoprivacy.xyz/app/rewards (the
+ * each station's HYPE can be claimed once per address (V3), and each station shows its own state (locked, claimable,
+ * queued, paid, owed, claimed with the earlier pool). The claim itself is made on sottoprivacy.xyz/app/rewards (the
  * pool pays only with the site's attestation: a human check there and deposits from the claiming address); this tab
  * opens it. A failed payout is still withdrawn from here (`rewardsWithdrawOwed`).
  */
-import { REWARDS_CONFIG, REWARD_TASKS, usdWhole, type RewardStatus } from '@sotto/wallet-core/rewards'
+import { REWARDS_CONFIG, REWARD_TASKS, usdWhole, type RewardStatus, type StationClaimPhase } from '@sotto/wallet-core/rewards'
 import { h, call, fmt, errBox, setErr, errorBlock, type Child } from './dom'
 import { icon, shortAddr } from './ui'
 import type { Ctx } from './wallet'
@@ -18,7 +19,10 @@ interface ChainView {
   available?: string
   queued?: string
   queueLength?: string
-  claim?: { level: number; state: number; position: string } | null
+  /** each station's claim for this address (background StationClaimRow) */
+  claims?: { level: number; phase: StationClaimPhase; position: string }[]
+  /** the live pool counts stations per address (V3); false = a V2 pool, one claim per address */
+  perStation?: boolean
   gas?: string
   /** USD cents of own deposits per station (V2 pool); null / absent on the old pool */
   minDepositsCents?: number[] | null
@@ -32,6 +36,8 @@ const TOP = REWARDS_CONFIG.stations[2]
 const pts = (n: number) => `${n.toLocaleString('en-US')} pts`
 const hype = (wei: string | undefined) => (wei === undefined ? '— HYPE' : `${fmt(BigInt(wei), 18, 4)} HYPE`)
 const usd = (n: number) => `$${Math.floor(n).toLocaleString('en-US')}`
+/** the station is done for this address (claimed here or with the earlier pool): the bar shows a tick */
+const done = (p: StationClaimPhase | undefined) => p === 'queued' || p === 'paid' || p === 'owed' || p === 'earlier'
 
 export async function rewardsHome(ctx: Ctx, body: HTMLElement) {
   body.append(h('h2', { class: 'section-title' }, 'Rewards'))
@@ -61,7 +67,7 @@ function pointsCard(s: RewardStatus, c: ChainView) {
   const fill = h('span', { class: 'pts-fill' })
   fill.style.width = `${Math.min(1, s.points / TOP) * 100}%`
   const stops = s.stations.map((st) => {
-    const el = h('span', { class: `pts-stop${st.reached ? ' on' : ''}`, 'data-testid': `station-${st.level}` }, c.claim?.level === st.level ? '✓' : String(st.level + 1))
+    const el = h('span', { class: `pts-stop${st.reached ? ' on' : ''}`, 'data-testid': `station-${st.level}` }, done(c.claims?.[st.level]?.phase) ? '✓' : String(st.level + 1))
     el.style.left = `${(st.threshold / TOP) * 100}%`
     return el
   })
@@ -87,11 +93,11 @@ function claimCard(s: RewardStatus, c: ChainView, redraw: () => void) {
   const rows: Child[] = s.stations.map((st) => {
     const head = h('div', { class: 'row between' }, h('b', null, `Station ${st.level + 1}`), h('span', null, hype(c.amounts?.[st.level])))
     const row = (state: string, ...rest: Child[]) => h('div', { class: 'pts-claim', 'data-testid': `claim-${st.level}`, 'data-state': state }, head, ...rest)
-    const mine = c.claim
-    if (mine && mine.level === st.level) {
-      if (mine.state === 1) return row('queued', h('p', { class: 'small' }, `Queued, position ${mine.position}: paid as soon as the pool is funded.`))
-      if (mine.state === 2) return row('paid', h('p', { class: 'small up' }, 'Claimed and paid ✓'))
-      if (mine.state === 3) {
+    const mine = c.claims?.[st.level]
+    if (mine) {
+      if (mine.phase === 'queued') return row('queued', h('p', { class: 'small' }, `Queued, position ${mine.position}: paid as soon as the pool is funded.`))
+      if (mine.phase === 'paid') return row('paid', h('p', { class: 'small up' }, 'Claimed and paid ✓'))
+      if (mine.phase === 'owed') {
         const b = h('button', { class: 'small' }, 'Withdraw') as HTMLButtonElement
         b.onclick = async () => {
           b.disabled = true
@@ -105,8 +111,12 @@ function claimCard(s: RewardStatus, c: ChainView, redraw: () => void) {
         }
         return row('owed', h('p', { class: 'small' }, 'The payment could not be sent to this address. Withdraw it yourself.'), b)
       }
+      if (mine.phase === 'earlier') return row('earlier', h('p', { class: 'small muted' }, 'Claimed with the earlier rewards pool. Each station is paid once per address.'))
+      if (mine.phase === 'closed') {
+        const at = c.claims?.find((x) => x.phase !== 'closed' && x.phase !== 'none')
+        return row('locked', h('p', { class: 'small muted' }, `This address claimed ${at ? `at station ${at.level + 1}` : 'already'} in this pool.`))
+      }
     }
-    if (mine) return row('locked', h('p', { class: 'small muted' }, `This address claimed at station ${mine.level + 1}.`))
     const need = c.minDepositsCents?.[st.level]
     const needLine = need ? h('p', { class: 'small muted', 'data-testid': `claim-${st.level}-needs` }, `Needs ${usdWhole(need)} deposited into Sotto from the address you claim to.`) : null
     if (!st.reached) return row('not-reached', h('p', { class: 'small muted' }, `${pts(Math.max(0, st.threshold - s.points))} to go`), needLine)
@@ -121,7 +131,9 @@ function claimCard(s: RewardStatus, c: ChainView, redraw: () => void) {
     h('div', { class: 'row between' }, h('span', { class: 'muted' }, 'Paid to'), h('span', { class: 'mono', 'data-testid': 'claim-address' }, c.address ? shortAddr(c.address) : '')),
     h('div', { class: 'row between' }, h('span', { class: 'muted' }, 'Claims'), h('span', { 'data-testid': 'pool-mode' }, c.paused ? 'Paused' : instant ? 'Paid instantly' : c.queueLength !== '0' ? `Queued (${c.queueLength} waiting)` : 'Queued until funded')),
     ...rows,
-    h('p', { class: 'small muted' }, 'One claim per wallet: claim now, or keep going for more.'),
+    h('p', { class: 'small muted', 'data-testid': 'claim-rule' }, c.perStation === false
+      ? 'This pool pays one station per address. Claiming each station opens with the new pool.'
+      : 'Each station can be claimed once per address, at its full amount: claim each one as you reach it.'),
     h('p', { class: 'small muted', 'data-testid': 'claim-on-site' }, 'Claims are made on sottoprivacy.xyz: a quick human check and your deposits from the claiming address are checked there, then this extension signs the claim (connect it on that page).'),
     lowGas ? h('p', { class: 'note public small' }, icon('info', 14), h('span', null, 'Your public account has almost no HYPE: a claim needs a little for gas.')) : null,
     err,

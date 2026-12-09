@@ -12,7 +12,7 @@ import { decodeFunctionData, toFunctionSelector, type Address } from 'viem'
 import {
   REWARDS_CONFIG, REWARD_TASKS, RewardBook, applyAction, barProgress, claimCalldata, emptyProgress, parseProgress, parseRewardLevel, parseRewardStatus,
   rewardStatus, rewardsConnectMethods, REWARDS_METHOD, REWARDS_USER_ABI, REWARDS_ATTEST_PATH, attestRefusalMessage, parseAttestResult,
-  parseRewardAttestation, requestRewardAttestation, type RewardProgress, type RewardTextStore,
+  parseRewardAttestation, requestRewardAttestation, stationClaimPhase, stationClaimPhases, CLAIM_STATE, type RewardProgress, type RewardTextStore,
 } from '../src/rewards'
 import { SottoConnect, type ConnectBackend, type ConnectGrants, type ConnectWallet } from '../src/connect'
 import type { DoneAction } from '../src/actions'
@@ -209,6 +209,40 @@ test('the record is encrypted at rest in the site wallet store: no counter, task
   assert.equal(await other.get('rewards.v1'), null)
 })
 
+test('V3: the per-station view (claims(user)) and its phases; 4 = claimed in an earlier pool', () => {
+  assert.equal(toFunctionSelector(REWARDS_USER_ABI.find((x) => x.type === 'function' && x.name === 'claims')!), toFunctionSelector('claims(address)'))
+  assert.deepEqual([0, 1, 2, 3, 4, 9].map(stationClaimPhase), ['none', 'queued', 'paid', 'owed', 'earlier', 'none'])
+  assert.equal(CLAIM_STATE.claimedEarlier, 4)
+  // V3: each station on its own
+  assert.deepEqual(stationClaimPhases({ claims: [2, 0, 4], claimedLevel: [true, 2], claimState: [2, 0, 0] }), ['paid', 'none', 'earlier'])
+  // V2 (before the switch): one claim per address closes the other stations
+  assert.deepEqual(stationClaimPhases({ claims: null, claimedLevel: [true, 1], claimState: [0, 1, 0] }), ['closed', 'queued', 'closed'])
+  assert.deepEqual(stationClaimPhases({ claims: null, claimedLevel: [false, 0], claimState: [0, 0, 0] }), ['none', 'none', 'none'])
+})
+
+test('points never depend on the pool or on claims: the book has no pool, and counting goes on after every station is reached', async () => {
+  // the record is one value per wallet / account (the stores name it without any contract address); switching the live
+  // pool (V2 -> V3) changes nothing the book reads or writes
+  let now = T0
+  const store = memStore()
+  const book = new RewardBook(store, () => now)
+  await book.record({ kind: 'swap', usd: 200 })
+  for (const k of ['shield', 'send', 'memeBuy', 'memeSell', 'orderPlaced', 'orderFilled', 'perpsOpen', 'perpsClose'] as const) await book.record({ kind: k } as DoneAction)
+  await book.record({ kind: 'withdraw', fresh: true, usd: 100 })
+  const before = await book.status()
+  assert.equal(before.reached, 2, 'all three stations reached')
+  const saved = store.value
+  // "a pool-address change": a new book over the same store (what a reload with another `rewards` address does)
+  now += 1_000
+  const after = new RewardBook(store, () => now)
+  assert.deepEqual(await after.status(), before)
+  assert.equal(store.value, saved, 'reading wrote nothing')
+  // and it keeps counting past the top station
+  await after.record({ kind: 'memeBuy', usd: 50 })
+  assert.ok((await after.status()).points > before.points)
+  assert.ok(!(store.value ?? '').includes('0x'), 'no address in the record')
+})
+
 const SIG = `0x${'ab'.repeat(65)}` as const
 
 test('claim calldata (V2: level, deadline, signature) and level parsing', () => {
@@ -240,7 +274,8 @@ test('refusal messages say plainly what is missing', () => {
     attestRefusalMessage({ level: 2, reason: 'low-deposit', depositedCents: 0, requiredCents: 10_000 }),
     'Station 3 needs $100 deposited from this address; you have $0.',
   )
-  assert.equal(attestRefusalMessage({ level: 0, reason: 'claimed', depositedCents: 0, requiredCents: 0 }), 'This address has already claimed.')
+  assert.equal(attestRefusalMessage({ level: 0, reason: 'claimed', depositedCents: 0, requiredCents: 0 }), 'This address has already claimed station 1.')
+  assert.equal(attestRefusalMessage({ level: 2, reason: 'claimed', depositedCents: 0, requiredCents: 0 }), 'This address has already claimed station 3.')
 })
 
 const fakeFetch = (status: number, body: unknown, seen?: { url?: string; init?: RequestInit }) =>
