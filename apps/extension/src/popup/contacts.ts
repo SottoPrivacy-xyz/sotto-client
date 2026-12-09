@@ -143,10 +143,10 @@ export function contactsField(input: HTMLInputElement, o: { kinds: () => readonl
     q.focus()
   }
 
-  /** after a successful send to `to`: offer to save it when it is an address not in the list */
-  const offer = (to: string) => {
+  /** after a successful send to `to`: offer to save it when it is an address not in the list (true = `saveEl` shows it) */
+  const offer = (to: string): boolean => {
     const v = to.trim()
-    if (!contactKind(v) || findContact(list, v)) return
+    if (!contactKind(v) || findContact(list, v)) return false
     offeredFor = v
     const name = h('input', { placeholder: 'Name', maxlength: 40, autocomplete: 'off', 'data-testid': 'contact-save-name' }) as HTMLInputElement
     const box = errBox()
@@ -160,6 +160,7 @@ export function contactsField(input: HTMLInputElement, o: { kinds: () => readonl
     name.onkeydown = (e) => { if (e.key === 'Enter') save.click() }
     saveEl.replaceChildren(h('span', { class: 'field-label' }, 'Save to contacts?'), h('div', { class: 'row' }, name, save), box)
     saveEl.hidden = false
+    return true
   }
 
   void load()

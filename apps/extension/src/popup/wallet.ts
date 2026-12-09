@@ -10,6 +10,8 @@
  *
  * Everything else (networks, services, auto-lock, recovery phrase, connected sites, about) is in Settings (menu).
  * Sub-pages (Send, Swap, Receive, Make private, Settings) replace the screen and hide the bottom bar.
+ * A finished action (send, withdraw, swap, make private, unwrap) returns to Home (`ctx.done`), with what happened in a
+ * notice on top (its hash, an Activity link, a "Save to contacts" form) and the balances refreshed.
  */
 import { BRAND, logoDataUri } from '../brand'
 import { h, call, errorBlock, type Child } from './dom'
@@ -35,9 +37,25 @@ export interface Ctx {
   /** a sub-page in place of the tabs; `back()` returns to the tab */
   page: (build: (back: () => void) => Node[]) => void
   tab: (t: Tab) => void
+  /** an action finished: back to Home, with `n` in a notice on top and the balances synced */
+  done: (n: DoneNotice) => void
+}
+
+/** what a finished action shows on Home: the line (its testid stays the page's, e.g. send-done) and optional parts */
+export interface DoneNotice {
+  text: string
+  testid: string
+  /** a link to the Activity tab (for what is still on its way: a bridge, a Hyperliquid buy) */
+  activity?: boolean
+  /** e.g. the "Save to contacts?" form after a send to a new address */
+  extra?: HTMLElement | null
 }
 
 let current: Tab = 'home'
+/** the notice of the last finished action: shown on Home until dismissed or the user moves on (another tab / page) */
+let notice: DoneNotice | null = null
+/** Home's next load syncs the private balance (after an action, so the new balances show at once) */
+let syncNext = false
 /** Home's coin filter survives re-renders */
 let coinFilter: 'all' | 'private' | 'public' = 'all'
 
@@ -45,15 +63,27 @@ export function renderWallet(app: HTMLElement, s: any, refresh: () => void, init
   document.body.classList.add('shell')
   setIconBase(s.private?.indexerUrl)
   const ctx: Ctx = {
-    s, app, refresh,
+    s, app,
+    // a full re-render after a switch of wallet / account / network, a lock…: the last action's notice is not theirs
+    refresh: () => { notice = null; refresh() },
     page(build) {
       cancelAllPrepared() // a proof made for the page being left frees its notes
+      notice = null
       document.body.classList.add('subpage')
       app.replaceChildren(h('div', { class: 'page' }, ...build(() => { document.body.classList.remove('subpage'); draw() })))
     },
     tab(t) {
+      if (t !== current) notice = null
       current = t
       draw()
+    },
+    done(n) {
+      notice = n
+      syncNext = true
+      current = 'home'
+      draw()
+      app.scrollTop = 0
+      window.scrollTo(0, 0)
     },
   }
   const draw = () => {
@@ -61,6 +91,7 @@ export function renderWallet(app: HTMLElement, s: any, refresh: () => void, init
     document.body.classList.remove('subpage')
     const body = h('div', { class: 'tabbody', 'data-testid': `tab-${current}-body` })
     app.replaceChildren(topBar(ctx), body, bottomBar(ctx))
+    if (current === 'home' && notice) body.append(doneNotice(ctx, notice))
     if (current === 'home') home(ctx, body)
     if (current === 'perps') perpsHome(ctx, body)
     if (current === 'orders') void ordersHome(ctx, body)
@@ -261,7 +292,20 @@ async function home(ctx: Ctx, body: HTMLElement) {
       if (!lastPortfolio) list.replaceChildren(errorBlock(e, () => void load(true), 'public-error'))
     }
   }
-  void load(false)
+  const sync = syncNext
+  syncNext = false
+  void load(sync)
+}
+
+/** the finished action on top of Home: ✓ line, Activity link, its extra (Save to contacts), a close button */
+function doneNotice(ctx: Ctx, n: DoneNotice) {
+  const el = h('div', { class: 'done-notice', role: 'status', 'data-testid': 'home-notice' },
+    h('div', { class: 'done-row' },
+      h('div', { class: 'ok', 'data-testid': n.testid }, n.text),
+      h('button', { class: 'icon-btn small', 'aria-label': 'Dismiss', 'data-testid': 'home-notice-close', onclick: () => { notice = null; el.remove() } }, icon('close', 16))),
+    n.activity ? h('button', { class: 'link-btn', 'data-testid': 'home-notice-activity', onclick: () => ctx.tab('activity') }, icon('activity', 14), 'Open Activity') : null,
+    n.extra ?? null)
+  return el
 }
 
 const ago = (t: number) => {

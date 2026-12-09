@@ -294,10 +294,11 @@ export function sendPage(ctx: Ctx) {
       const id = key ? prep.take(key) : null
       const first = id ? 'Sending the prepared proof…' : 'Preparing the private proof…'
       if (side === 'private' && OLD_PRIVATE.test(v)) throw new Error(OLD_PRIVATE_MSG)
+      let msg: string
       if (side === 'private' && isPrivateTo(v)) {
         const t0 = performance.now()
         const r = await timed('send', stage, first, () => submitOr(id, () => call('sendPrivate', { token: tok.token, decimals: tok.decimals, to: v, amount: a })))
-        done.textContent = `Sent privately ✓ ${shortAddr(r.hash)} · ${(untilIncluded(stage, t0) / 1000).toFixed(2)} s`
+        msg = `Sent privately ✓ ${shortAddr(r.hash)} · ${(untilIncluded(stage, t0) / 1000).toFixed(2)} s`
       } else if (isAddress(v) && side === 'private') {
         // the previewed (rounded) amount the user saw; rounding is idempotent, so the wallet keeps it as it is
         const sent = previewed
@@ -309,14 +310,14 @@ export function sendPage(ctx: Ctx) {
         previewed = null // one send per preview
         const drop = gas.checked
         const r = await timed('withdraw', stage, first, () => submitOr(id, () => call('unshield', { token: sent.token, decimals: tok.decimals, to: v, amount: sent.amount, gasDrop: drop, previewId: sent.previewId })))
-        done.textContent = `Withdrawn ✓ ${shortAddr(r.hash)}${sent.rounded ? ` · ${sent.amount} ${tok.symbol} (rounded)` : ''}`
+        msg = `Withdrawn ✓ ${shortAddr(r.hash)}${sent.rounded ? ` · ${sent.amount} ${tok.symbol} (rounded)` : ''}`
       } else if (isAddress(v)) {
         if (id) void call('cancelPrepared', { id }).catch(() => {})
         const hash = await call('sendPublic', { token: tok.token, decimals: tok.decimals, to: v, amount: a })
-        done.textContent = `Sent ✓ ${shortAddr(hash)}`
+        msg = `Sent ✓ ${shortAddr(hash)}`
       } else throw new Error('Enter a sotto1… or @name (private) or a 0x address.')
-      book.offer(v)
-      void load()
+      // back to Home with the result on top (and the "Save to contacts?" form for a new address)
+      ctx.done({ text: msg, testid: 'send-done', extra: book.offer(v) ? book.saveEl : null })
     }, 'Sending…')
 
     void load()
@@ -388,7 +389,7 @@ export function shieldPage(ctx: Ctx) {
       if (!tok) throw new Error('Choose a token.')
       const token = tok.token === 'native' ? 'WHYPE' : tok.token
       const hash = await stage.run('Preparing the deposit…', () => call('shield', { token, amount: amt.value.trim() }))
-      done.textContent = `Deposited ✓ ${shortAddr(hash)}. It shows in your private balance after the next sync.`
+      ctx.done({ text: `Deposited ✓ ${shortAddr(hash)}. It shows in your private balance after the next sync.`, testid: 'shield-done' })
     }, 'Depositing…')
     void holdings('public').then((r) => tf.set(r.list)).catch(() => tf.set([]))
     return [

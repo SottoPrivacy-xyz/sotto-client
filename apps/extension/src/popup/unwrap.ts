@@ -81,10 +81,7 @@ export function unwrapPage(ctx: Ctx) {
         amt.disabled = max.disabled = true
         try {
           const hash = await call('unwrapWhype', { amount: typed })
-          confirmBox.replaceChildren()
-          amt.value = ''
-          done.textContent = `Unwrapped ✓ ${shortAddr(hash)}. ${amount(wei, 18, 18)} HYPE is on your public address.`
-          await load()
+          ctx.done({ text: `Unwrapped ✓ ${shortAddr(hash)}. ${amount(wei, 18, 18)} HYPE is on your public address.`, testid: 'unwrap-done' })
         } finally {
           no.disabled = false
           amt.disabled = max.disabled = false

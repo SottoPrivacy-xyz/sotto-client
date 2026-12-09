@@ -708,3 +708,9 @@ body.terminal main { max-width: 1440px; margin: 0 auto; padding: 16px 24px 28px;
 .contact-none { padding: 16px; text-align: center; }
 .kindline.contact-match { color: var(--ink); }
 .contact-save .row input { flex: 1; min-width: 0; }
+/* a finished action, on top of Home (wallet.ts doneNotice) */
+.done-notice { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; margin: 4px 0 12px; border-radius: var(--radius); background: var(--good-bg); }
+.done-notice .done-row { display: flex; align-items: flex-start; gap: 8px; }
+.done-notice .done-row .ok { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; }
+.done-notice .link-btn { align-self: flex-start; }
+.done-notice .contact-save { margin-top: 2px; }

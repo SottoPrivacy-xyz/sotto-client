@@ -316,10 +316,7 @@ export function swapPage(ctx: Ctx, preset?: { dest?: Dest; to?: Tok }) {
           void quote()
           throw e
         })
-        done.textContent = `Swapped ✓ ${shortAddr(r.hash)}${r.approveHash ? ' · approval sent first' : ''} · from your public address`
-        amt.value = ''
-        void loadBalances(true)
-        quoteSoon()
+        ctx.done({ text: `Swapped ✓ ${shortAddr(r.hash)}${r.approveHash ? ' · approval sent first' : ''} · from your public address`, testid: 'swap-done' })
       } else if (dest === 'elysium') {
         if (!to) throw new Error('Choose the token to receive.')
         const key = prepKey()
@@ -337,7 +334,7 @@ export function swapPage(ctx: Ctx, preset?: { dest?: Dest; to?: Tok }) {
             void requote()
             throw e
           })
-        done.textContent = `Swapped ✓ ${shortAddr(r.hash)} · ${(untilIncluded(stage, t0) / 1000).toFixed(2)} s${r.viaTicket ? ' · instant' : ''}`
+        ctx.done({ text: `Swapped ✓ ${shortAddr(r.hash)} · ${(untilIncluded(stage, t0) / 1000).toFixed(2)} s${r.viaTicket ? ' · instant' : ''}`, testid: 'swap-done' })
       } else if (dest === 'hyperevm') {
         if (recipientMode === 'own' && !isAddress(addr.value.trim())) throw new Error('Enter the 0x address on HyperEVM.')
         clearTimeout(qt)
@@ -349,11 +346,13 @@ export function swapPage(ctx: Ctx, preset?: { dest?: Dest; to?: Tok }) {
         if (!bridgeQuote || bridgeQuote.id !== q.id || !matchesForm(q)) throw new Error('The form changed. Check the recipient and amount again.')
         bridgeQuote = null
         const r = await stage.run('Preparing the private withdrawal…', () => call('bridgeSend', { quoteId: q.id, to: q.to, amount: q.amount, token: q.token, allowVisibleFee: q.feeVisible }))
-        done.textContent = `On its way to HyperEVM ✓ ${shortAddr(r.recipient)}. Follow it in Activity.`
+        ctx.done({ text: `On its way to HyperEVM ✓ ${shortAddr(r.recipient)}. Follow it in Activity.`, testid: 'swap-done', activity: true })
       } else {
         if (!to) throw new Error('Choose the token to receive.')
         const r = await stage.run('Funding your Hyperliquid account…', () => call('hlSpotBuy', { coin: to!.coin, usd: Number(v) }))
-        done.textContent = r.stage === 'funding' ? 'Funding sent ✓ The buy is placed when the USDC arrives (a few minutes). Follow it in Activity.' : `Bought ✓ ${to.symbol} on Hyperliquid`
+        ctx.done(r.stage === 'funding'
+          ? { text: 'Funding sent ✓ The buy is placed when the USDC arrives (a few minutes). Follow it in Activity.', testid: 'swap-done', activity: true }
+          : { text: `Bought ✓ ${to.symbol} on Hyperliquid`, testid: 'swap-done' })
       }
     }, 'Working…')
 

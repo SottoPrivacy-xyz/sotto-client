@@ -153,6 +153,11 @@ const handlers: Record<string, (a: any) => unknown> = {
     }
   },
   publicSwap: () => delay({ hash: HASH, approveHash: null, amountOut: '0', minOut: '0' }, 900),
+  // finished actions (they return to Home with a notice): a hash after a short wait
+  shield: () => delay(HASH, 900),
+  sendPublic: () => delay(HASH, 700),
+  unwrapQuote: (a) => ({ ok: true, amount: String(BigInt(Math.round(Number(a.amount) * 1e6)) * 10n ** 12n), maxFee: String(3n * 10n ** 13n), from: PUB }),
+  unwrapWhype: () => delay(HASH, 700),
   hlSpotPlan: (a) => planHlSpotBuy(perpsStatus as any, a.coin, Number(a.usd)),
   // the withdraw preview with the deposit checks (a deposit of 100 an hour ago; few depositors of anything but HYPE / USDC)
   exitPreview: (a) => {
