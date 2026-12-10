@@ -197,9 +197,13 @@ export function swapPage(ctx: Ctx, preset?: { dest?: Dest; to?: Tok }) {
       const dec = to?.decimals ?? 18
       const ok = BigInt(q.amountOut) > 0n
       shown = ok && q.limit ? { key, limit: q.limit, at: Date.now() } : null
-      toAmt.textContent = ok ? amount(BigInt(q.amountOut), dec) : 'No route'
+      // private HYPE is held as WHYPE: WHYPE -> HYPE inside the vault is the same token, not a swap (mainnet 2026-12-10)
+      const sameHype = !ok && fromAcct === 'private' && ['HYPE', 'WHYPE'].includes(from?.symbol ?? '') && (to?.address === 'native' || ['HYPE', 'WHYPE'].includes(to?.symbol ?? ''))
+      toAmt.textContent = ok ? amount(BigInt(q.amountOut), dec) : sameHype ? 'Same token' : 'No route'
       plan.replaceChildren(...(shown && from ? [stepList(costRows(q, from))] : []))
-      toSub.textContent = ok ? `${q.minOut ? `at least ${amount(BigInt(q.minOut), dec)} · ` : ''}via ${q.route} · 0.3% fee included` : ''
+      toSub.textContent = ok
+        ? `${q.minOut ? `at least ${amount(BigInt(q.minOut), dec)} · ` : ''}via ${q.route} · 0.3% fee included`
+        : sameHype ? 'Private HYPE is kept as WHYPE. To get plain HYPE, use Send to a public address: it is unwrapped on the way.' : ''
     }
     /** From: Public: what the quote and the swap are for ('native' = HYPE; WHYPE stays WHYPE) */
     const publicForm = () => ({ tokenIn: from?.token ?? '', tokenOut: to?.address ?? '', amount: amt.value.trim(), decimals: from?.decimals })

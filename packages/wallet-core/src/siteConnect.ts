@@ -354,6 +354,11 @@ export class SiteConnect {
     return this.privateWallet().gasDropQuote(getAddress(token))
   }
 
+  /** a send / withdraw form's "Max": the private balance less the relayer fee when the fee comes out of it */
+  maxSpend(token: Address, kind: 'transfer' | 'withdraw' | 'withdraw_gas') {
+    return this.privateWallet().maxSpend(getAddress(token), kind)
+  }
+
   // ---------------------------------------------------------------- speed: timed + prepared account actions
   // Same rules as send / withdraw above (the page is the user's own; no sheet for them today), with the action's
   // timeline and its marks (`onMark`: op id, mark, time, hash, block, relayer timings; never an amount or a key).

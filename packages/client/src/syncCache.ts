@@ -38,6 +38,8 @@ export interface StoredNote {
   s: string
   /** key index */
   k: number
+  /** sealed to this wallet by someone else (Note.received); absent in caches saved before 1.0.19 */
+  r?: 1
 }
 
 export interface SyncMeta {
@@ -118,6 +120,7 @@ export class SyncCache {
       const notes: Note[] = []
       for (const r of m.notes) {
         const n = new Note({ amount: BigInt('0x' + r.a), blinding: BigInt('0x' + r.b), keyIndex: r.k, owner: keys, index: r.i, asset: BigInt('0x' + r.s) })
+        if (r.r) n.received = true
         if (!(r.i >= 0 && r.i < leaves.length) || n.commitment.toString() !== leaves[r.i]) throw new Error('note does not match its leaf')
         notes.push(n)
       }
@@ -155,7 +158,7 @@ export class SyncCache {
         v: SYNC_CACHE_VERSION, vault: this.base.split('/')[2], leaves, nullifiers: n, root: s.tree.root!, savedAt: Date.now(),
         kinds: NOTE_FORMATS.map((f) => f.kind),
         notes: s.notes.filter((x) => x.index !== null && x.index < leaves && x.asset !== undefined).map((x) => ({
-          i: x.index!, a: x.amount.toString(16), b: x.blinding.toString(16), s: x.asset!.toString(16), k: x.keyIndex,
+          i: x.index!, a: x.amount.toString(16), b: x.blinding.toString(16), s: x.asset!.toString(16), k: x.keyIndex, ...(x.received ? { r: 1 as const } : {}),
         })),
       }
       for (const [k, b] of writes) await this.store.setBytes(k, b)

@@ -204,3 +204,39 @@ test('server: behind the proxy the rate limit keys on the LAST X-Forwarded-For h
     await new Promise((ok) => server.close(ok))
   }
 })
+
+test('refusals say how long to wait: 503 busy and 429 carry Retry-After, exposed to the browser (CORS)', async () => {
+  const b = new WeightBudget(100, 40)
+  assert.ok(b.take(30, 'info', 0) && b.take(30, 'info', 10_000))
+  assert.equal(b.retryAfterMs(20, 'info', 20_000), 40_000, 'the first 30 leave the window at 60 s')
+  assert.equal(b.retryAfterMs(40, 'info', 20_000), 50_000, 'both must leave')
+  assert.equal(b.retryAfterMs(1, 'exchange', 20_000), 0, 'the exchange reserve is free')
+  const l = new SaltedRateLimiter(2, 3_600_000, 0)
+  assert.equal(l.retryAfterMs('c', 0), 0)
+  l.limited('c', 1_000); l.limited('c', 2_000); l.limited('c', 3_000)
+  assert.equal(l.retryAfterMs('c', 3_000), 59_000, 'until one of the three (refused one included) is out of the window')
+
+  const up = upstream(() => [200, { ok: true }])
+  const p = createHlProxy({ upstream: 'https://hl.test', fetch: up.f, weightPerMinute: 25, exchangeReserve: 4 })
+  assert.equal((await p.info(JSON.stringify({ type: 'userFills', user: USER }))).status, 200)
+  const r = await p.info(JSON.stringify({ type: 'userFees', user: USER }))
+  assert.deepEqual([r.status, r.retryAfter! >= 1 && r.retryAfter! <= 60], [503, true])
+
+  const { server } = createHlProxyServer({ upstream: 'https://hl.test', fetch: up.f, upstreamWs: null, infoPerMinute: 1 })
+  await new Promise<void>((ok) => server.listen(0, '127.0.0.1', ok))
+  try {
+    const port = (server.address() as AddressInfo).port
+    const info = () => fetch(`http://127.0.0.1:${port}/info`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ type: 'allMids' }) })
+    const ok = await info()
+    assert.equal(ok.status, 200)
+    assert.equal(ok.headers.get('retry-after'), null)
+    assert.match(ok.headers.get('access-control-expose-headers') ?? '', /retry-after/i)
+    const limited = await info()
+    assert.equal(limited.status, 429)
+    assert.deepEqual(await limited.json(), { error: 'slow down' })
+    const s = Number(limited.headers.get('retry-after'))
+    assert.ok(s >= 1 && s <= 60, `Retry-After ${s}`)
+  } finally {
+    await new Promise((ok) => server.close(ok))
+  }
+})

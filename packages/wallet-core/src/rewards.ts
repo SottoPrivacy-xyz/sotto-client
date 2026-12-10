@@ -77,7 +77,7 @@ export const REWARDS_CONFIG: { readonly stations: readonly [number, number, numb
     { id: 'make-private', title: 'Make funds private', how: 'Deposit into your private balance, from this wallet or from MetaMask / Rabby.', points: 50, metric: 'shield', target: 1, unit: 'count', site: '/app/account', extension: 'home' },
     { id: 'private-send', title: 'Send privately', how: 'Send any amount to a sotto1… address (your own works).', points: 50, metric: 'send', target: 1, unit: 'count', site: '/app/account', extension: 'home' },
     { id: 'private-swap', title: 'Swap privately', how: 'Swap any token from your private balance.', points: 50, metric: 'swap', target: 1, unit: 'count', site: '/app/swap', extension: 'swap' },
-    { id: 'withdraw-fresh', title: 'Withdraw to a fresh address', how: 'Withdraw to a new address that is not one of yours.', points: 75, metric: 'withdrawFresh', target: 1, unit: 'count', site: '/app/account', extension: 'home' },
+    { id: 'withdraw-fresh', title: 'Withdraw to a fresh address', how: 'Withdraw to an address outside your Sotto wallet (not one of its accounts).', points: 75, metric: 'withdrawFresh', target: 1, unit: 'count', site: '/app/account', extension: 'home' },
     { id: 'meme-round', title: 'Buy and sell a meme', how: 'Quick-buy a meme, then quick-sell it.', points: 75, metric: 'memeRound', target: 1, unit: 'count', site: '/app/memes', extension: 'swap' },
     { id: 'order-placed', title: 'Place an order', how: 'A limit, TP / SL, DCA or TWAP order that runs on this device.', points: 50, metric: 'orderPlaced', target: 1, unit: 'count', site: '/app/orders', extension: 'orders' },
     { id: 'order-filled', title: 'An order fills', how: 'Keep the wallet unlocked until one of your orders runs.', points: 75, metric: 'orderFilled', target: 1, unit: 'count', site: '/app/orders', extension: 'orders' },
@@ -86,8 +86,8 @@ export const REWARDS_CONFIG: { readonly stations: readonly [number, number, numb
     { id: 'sotto-connect', title: 'Connect with Sotto Connect', how: 'Connect the Sotto extension to the Sotto site.', points: 50, metric: 'connect', target: 1, unit: 'count', site: null, extension: 'settings' },
     { id: 'use-extension', title: 'Use the extension', how: 'Make any private action with the Sotto extension.', points: 50, metric: 'extension', target: 1, unit: 'count', site: null, extension: 'home' },
     { id: 'swap-volume', title: 'Private swaps: $200', how: '1 point per $1 swapped from your private balance.', points: 200, metric: 'swapUsd', target: 200, unit: 'usd', site: '/app/swap', extension: 'swap' },
-    { id: 'meme-volume', title: 'Meme trades: $100', how: '1 point per $1 of quick buys and sells.', points: 100, metric: 'memeUsd', target: 100, unit: 'usd', site: '/app/memes', extension: 'swap' },
-    { id: 'withdraw-volume', title: 'Withdrawals: $100', how: '1 point per $1 withdrawn to fresh addresses.', points: 100, metric: 'withdrawUsd', target: 100, unit: 'usd', site: '/app/account', extension: 'home' },
+    { id: 'meme-volume', title: 'Meme trades: $100', how: '1 point per $1 of meme buys and sells on Onchain.', points: 100, metric: 'memeUsd', target: 100, unit: 'usd', site: '/app/memes', extension: 'swap' },
+    { id: 'withdraw-volume', title: 'Withdrawals: $100', how: '1 point per $1 of HYPE or USDC withdrawn to an address outside your Sotto wallet.', points: 100, metric: 'withdrawUsd', target: 100, unit: 'usd', site: '/app/account', extension: 'home' },
   ],
 }
 

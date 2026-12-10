@@ -181,15 +181,62 @@ export const roundSize = (sz: number, szDecimals: number) => Number(sz.toFixed(s
 
 export interface PerpAsset { name: string; szDecimals: number; maxLeverage: number; index: number; onlyIsolated?: boolean }
 
-/** waits between retries of an /info read the hl-proxy refused as busy (about 25 s in total) */
+/**
+ * Waits between retries of an /info read the hl-proxy refused as busy (about 25 s in total). They are also the client's
+ * cool-down after consecutive busy answers (see `HyperliquidClient.info`).
+ */
 export let INFO_BUSY_BACKOFF_MS = [1_000, 2_000, 4_000, 8_000, 10_000]
 export const setInfoBusyBackoff = (ms: number[]) => { INFO_BUSY_BACKOFF_MS = ms }
+/** a Retry-After longer than this is not waited for in one go */
+const MAX_RETRY_AFTER_MS = 30_000
+
+/**
+ * The hl-proxy refused a request without forwarding it: 503 "proxy busy" (the weight budget all users share) or 429
+ * "slow down" (this client's own limit). Nothing reached Hyperliquid. The message keeps the old form
+ * ("hyperliquid info 503: …") for callers that match on it.
+ */
+export class HlBusyError extends Error {
+  constructor(message: string, readonly status: number, readonly retryAfterMs?: number) {
+    super(message)
+    this.name = 'HlBusyError'
+  }
+}
+
+/** a refusal of our hl-proxy that forwarded nothing (its own texts only: Hyperliquid's own 429 is not one) */
+const PROXY_BUSY = /proxy busy|slow down/i
+const isProxyBusy = (status: number, text: string) => (status === 503 || status === 429) && PROXY_BUSY.test(text)
+
+/** Retry-After (seconds or an HTTP date) in ms; undefined when absent or unreadable */
+export function retryAfterMs(h: string | null | undefined, now = Date.now()): number | undefined {
+  if (!h) return undefined
+  const s = Number(h.trim())
+  if (Number.isFinite(s) && s >= 0) return Math.min(s * 1000, MAX_RETRY_AFTER_MS)
+  const at = Date.parse(h)
+  return Number.isFinite(at) ? Math.min(Math.max(0, at - now), MAX_RETRY_AFTER_MS) : undefined
+}
+
+/** true when `e` is a refusal of the hl-proxy that forwarded nothing (busy or rate limited), from a read or an action */
+export function isHlBusy(e: unknown): boolean {
+  if ((e as { name?: unknown })?.name === 'HlBusyError') return true
+  const m = String((e as Error)?.message ?? e)
+  return /^hyperliquid info (429|503)\b/.test(m) || /^hyperliquid: \{"error":"(proxy busy|slow down)/i.test(m)
+}
+
+const sleep = (ms: number) => new Promise((ok) => setTimeout(ok, ms))
 
 export class HyperliquidClient {
   readonly api: string
   readonly ws: string
   readonly mainnet: boolean
   private metaCache?: PerpAsset[]
+  /**
+   * Cool-down shared by every read of this client: after a busy answer no read is sent before `busyUntil`, so callers
+   * that run side by side (a page's refresh, an order) wait together instead of each hammering the proxy, which only
+   * kept its per-client limit tripped (live 2026-12-10: the perps page never recovered while it stayed open).
+   */
+  private busyUntil = 0
+  /** consecutive busy answers (any read); picks the cool-down from INFO_BUSY_BACKOFF_MS */
+  private busyStreak = 0
 
   constructor(o: { testnet?: boolean; api?: string; ws?: string; fetch?: typeof fetch } = {}) {
     this.mainnet = !o.testnet
@@ -199,34 +246,62 @@ export class HyperliquidClient {
   }
   private fetchImpl: typeof fetch = (...a) => fetch(...a)
 
+  /** ms until reads are sent again (0: not cooling down) */
+  coolingDownMs(now = Date.now()): number {
+    return Math.max(0, this.busyUntil - now)
+  }
+
+  private noteBusy(r: Response): number {
+    const list = INFO_BUSY_BACKOFF_MS
+    const backoff = list.length ? list[Math.min(this.busyStreak, list.length - 1)] : 0
+    this.busyStreak++
+    const wait = Math.max(backoff, retryAfterMs(r.headers.get('retry-after')) ?? 0)
+    this.busyUntil = Math.max(this.busyUntil, Date.now() + wait)
+    return wait
+  }
+
   async info<T = any>(body: unknown): Promise<T> {
     const req = () => this.fetchImpl(`${this.api}/info`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
-    let r = await req()
     // our hl-proxy shares one Hyperliquid weight budget between all users and answers 503 "proxy busy, retry shortly"
-    // without forwarding anything: a read is retried with backoff instead of failing the user's action (an end-session
-    // failed on it, live 2026-12-01)
-    for (const wait of INFO_BUSY_BACKOFF_MS) {
-      if (r.status !== 503 && r.status !== 429) break
-      const text = await r.clone().text().catch(() => '')
-      // 503 "proxy busy" (shared weight budget) or 429 "slow down" (per-client limit): nothing was forwarded
-      if (!/proxy busy|slow down/i.test(text)) break
-      await new Promise((ok) => setTimeout(ok, wait))
-      r = await req()
+    // (or 429 "slow down" past this client's own limit) without forwarding anything: a read is retried with backoff
+    // instead of failing the user's action (an end-session failed on it, live 2026-12-01), honouring Retry-After, and
+    // every read of this client waits out the same cool-down (`busyUntil`)
+    for (let retries = 0; ; retries++) {
+      const wait = this.busyUntil - Date.now()
+      if (wait > 0) await sleep(wait)
+      const r = await req()
+      if (r.status !== 503 && r.status !== 429) {
+        this.busyStreak = 0
+        if (!r.ok) throw new Error(`hyperliquid info ${r.status}: ${await r.text()}`)
+        return r.json() as Promise<T>
+      }
+      const text = await r.text().catch(() => '')
+      if (!isProxyBusy(r.status, text)) throw new Error(`hyperliquid info ${r.status}: ${text}`)
+      const cool = this.noteBusy(r)
+      if (retries >= INFO_BUSY_BACKOFF_MS.length) throw new HlBusyError(`hyperliquid info ${r.status}: ${text}`, r.status, cool)
     }
-    if (!r.ok) throw new Error(`hyperliquid info ${r.status}: ${await r.text()}`)
-    return r.json() as Promise<T>
   }
 
   /**
    * POST /exchange and return Hyperliquid's JSON as is ({ status: 'ok' | 'err', response }). Throws only on transport
    * errors or a non-JSON answer. `expiresAfter` (ms) makes Hyperliquid reject the action after that time.
+   * A refusal of our hl-proxy that forwarded nothing (503 "proxy busy", 429 "slow down") is sent again a few times with
+   * backoff: the same signed body, so it can never be executed twice (Hyperliquid takes a nonce once).
    */
   async exchangeRaw(action: unknown, signature: HlSignature, nonce: number, vaultAddress: Address | null = null, expiresAfter?: number): Promise<any> {
     const body: Record<string, unknown> = { action, nonce, signature, vaultAddress }
     if (expiresAfter !== undefined) body.expiresAfter = expiresAfter
-    const r = await this.fetchImpl(`${this.api}/exchange`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
-    const text = await r.text()
-    try { return JSON.parse(text) } catch { throw new Error(`hyperliquid exchange ${r.status}: ${text.slice(0, 300)}`) }
+    const send = JSON.stringify(body)
+    const waits = INFO_BUSY_BACKOFF_MS.slice(0, 3)
+    for (let i = 0; ; i++) {
+      const r = await this.fetchImpl(`${this.api}/exchange`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: send })
+      const text = await r.text()
+      if (i < waits.length && isProxyBusy(r.status, text)) {
+        await sleep(Math.max(waits[i], retryAfterMs(r.headers.get('retry-after')) ?? 0))
+        continue
+      }
+      try { return JSON.parse(text) } catch { throw new Error(`hyperliquid exchange ${r.status}: ${text.slice(0, 300)}`) }
+    }
   }
 
   /** POST /exchange; throws on any error, including per-order errors */

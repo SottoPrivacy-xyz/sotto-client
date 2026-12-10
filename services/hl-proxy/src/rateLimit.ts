@@ -29,6 +29,17 @@ export class SaltedRateLimiter {
     return h.length > this.perMinute
   }
 
+  /**
+   * ms until `client` may send again (0: now). Refused requests count too (limited() keeps them), so a client that keeps
+   * sending while limited stays limited: it is told how long to wait (Retry-After) instead.
+   */
+  retryAfterMs(client: string, now = Date.now()): number {
+    if (this.perMinute <= 0) return 0
+    const h = (this.hits.get(this.key(client, now)) ?? []).filter((t) => now - t < 60_000)
+    const k = h.length - this.perMinute
+    return k < 0 ? 0 : Math.max(0, h[k] + 60_000 - now)
+  }
+
   rotate(now = Date.now()) {
     this.salt = randomBytes(32)
     this.hits = new Map()

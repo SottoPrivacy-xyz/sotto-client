@@ -70,10 +70,20 @@ function urCall(command: number, input: Hex, deadline: bigint): Hex {
   return encodeFunctionData({ abi: urAbi, functionName: 'execute', args: [encodePacked(['uint8'], [command]), [input], deadline] })
 }
 
+/*
+ * V2_SWAP_EXACT_IN / V3_SWAP_EXACT_IN inputs for Universal Router 2.1.x (the one on Elysium, 0xA13f...4b45, Dispatcher.sol
+ * of Uniswap/universal-router 2.1.2):
+ *   abi.encode(address recipient, uint256 amountIn, uint256 amountOutMin, address[] | bytes path, bool payerIsUser,
+ *              uint256[] minHopPriceX36)
+ * The router reads word 5 as the offset of the per-hop price floors (`inputs.toUint256Array(5)`); the 5-field encoding
+ * of UR 1.x / 2.0 has no such word and reverts with SliceOutOfBounds() (0x3b99b53d), checked on a mainnet fork
+ * 2026-12-10. Empty array = no per-hop floor (amountOutMin still applies). Older routers read only words 0-4 and find
+ * the path through its own offset, so they accept this layout too.
+ */
 function v2Input(recipient: Address, amountIn: bigint, minOut: bigint, path: Address[]): Hex {
   return encodeAbiParameters(
-    [{ type: 'address' }, { type: 'uint256' }, { type: 'uint256' }, { type: 'address[]' }, { type: 'bool' }],
-    [recipient, amountIn, minOut, path, true], // payerIsUser: pull via Permit2 from the adapter
+    [{ type: 'address' }, { type: 'uint256' }, { type: 'uint256' }, { type: 'address[]' }, { type: 'bool' }, { type: 'uint256[]' }],
+    [recipient, amountIn, minOut, path, true, []], // payerIsUser: pull via Permit2 from the adapter; no per-hop floors
   )
 }
 
@@ -93,8 +103,8 @@ function v3Path(tokens: Address[], fees: number[]): Hex {
 
 function v3Input(recipient: Address, amountIn: bigint, minOut: bigint, path: Hex): Hex {
   return encodeAbiParameters(
-    [{ type: 'address' }, { type: 'uint256' }, { type: 'uint256' }, { type: 'bytes' }, { type: 'bool' }],
-    [recipient, amountIn, minOut, path, true],
+    [{ type: 'address' }, { type: 'uint256' }, { type: 'uint256' }, { type: 'bytes' }, { type: 'bool' }, { type: 'uint256[]' }],
+    [recipient, amountIn, minOut, path, true, []], // UR 2.1.x layout (see v2Input), no per-hop floors
   )
 }
 

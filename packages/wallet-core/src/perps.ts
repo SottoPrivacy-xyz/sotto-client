@@ -33,7 +33,7 @@ import {
   perpsReturnQuoteRequest, gasDropQuoteRequest, fetchPerpsQuote, checkPerpsFundingQuote, checkPerpsReturnQuote,
   checkGasDropQuote, signPerpsFunding, perpsFundingKeeperJob, perpsReturnKeeperJob, signHyperCoreDeposit,
   submitHyperCoreDeposit, perpsFundingCosts, perpsRefundCall, perpsCompleteCall, perpsRescueInCall, perpsAccountBalance,
-  hyperCoreInfo, schedulePerpsReturn, randomDelaySec, perpsAccount, perpsTransferKeys, parseOut, parseIn, HYPERCORE,
+  hyperCoreInfo, isHlBusy, schedulePerpsReturn, randomDelaySec, perpsAccount, perpsTransferKeys, parseOut, parseIn, HYPERCORE,
   type SottoKeys, type KVStore, type HlMarkets, type HlMarket, type HlAccountBookState, type HlAccountRecord, type HlAccountSummary, type PerpsEnds,
   type PerpsFundingPlan, type PerpsReturnPlan, type CheckedFundingQuote, type PerpsFundingConfig, type Tif,
 } from '@sotto/client'
@@ -248,6 +248,16 @@ const RETRY_OPEN_MS = 60 * MIN
 const MARKETS_RETRY_MS = 15_000
 /** a request to the keeper or to Hyperliquid without an answer is given up: it must not hold a transfer up for ever */
 const REQUEST_MS = 60_000
+/**
+ * An open page asks for the account every few seconds. The balances (clearinghouseState, spotClearinghouseState: weight 2
+ * at hl-proxy) are read every time; open orders and fills (weight 20 each, per dex) at most this often, sooner after an
+ * action of this wallet or when a position or a balance moved (a resting order filled, a trigger fired). Live 2026-12-10:
+ * re-reading everything every 5 s cost one page ~530 of the 800 weight a minute hl-proxy has for ALL users.
+ */
+const ORDERS_TTL_MS = 30_000
+const FILLS_TTL_MS = 60_000
+/** what a refused read (hl-proxy busy / rate limit) turns into when it stops an action: nothing was done */
+const busyText = (what: string) => `Hyperliquid is busy right now, so nothing was ${what}. Try again in a few seconds.`
 /** an order confirmation (market, price, size as shown) is valid this long */
 const ORDER_PREVIEW_TTL_MS = 30_000
 /** what the vault sends a helper so the relayer drops gas on it (0.001 WHYPE + the drop inside the fee) */
@@ -348,6 +358,24 @@ export interface OrderPreview {
   sl?: string
 }
 
+/** one fill of the active account, newest first (`fills()`) */
+export interface PerpsFill {
+  coin: string
+  name: string
+  side: 'buy' | 'sell'
+  px: number
+  sz: number
+  time: number
+  fee: number
+  builderFee: number
+  closedPnl: number
+  dir: string
+}
+
+/** positions and balances in short: when it changes, orders and fills may have changed too */
+const shapeOf = (x: Pick<HlAccountSummary, 'perps' | 'spot'>) =>
+  JSON.stringify([x.perps.map((p) => [p.dex, p.positions.map((q) => [q.coin, q.szi])]), x.spot.map((b) => [b.coin, b.total, b.hold])])
+
 const row = (m: HlMarket): MarketRow => ({
   coin: m.coin, name: m.name, kind: m.kind, category: m.kind === 'spot' ? 'spot' : m.dex ? 'hip3' : 'perp', dex: m.dex,
   collateral: m.collateral, markPx: m.markPx, midPx: m.midPx,
@@ -392,6 +420,14 @@ export class PerpsService {
   private lastWorth = new Map<number, { usd: number; at: number }>()
   /** [time, weight] of the last minute's reads of the search for accounts */
   private scanned: [number, number][] = []
+  /** the last account summary read, by index: shown (marked stale) while a read fails, never zeros instead */
+  private lastSummary = new Map<number, { summary: HlAccountSummary; at: number }>()
+  /** open orders / fills read less often than the balances (ORDERS_TTL_MS), and what the balances looked like then */
+  private slow = new Map<number, { orders?: { list: HlAccountSummary['openOrders']; at: number }; fills?: { list: PerpsFill[]; at: number }; shape?: string }>()
+  /** bumped by every action: what was read before it is not stored any more */
+  private slowGen = 0
+  /** the last fills read, by index (returned when a read fails) */
+  private lastFills = new Map<number, PerpsFill[]>()
 
   constructor(private readonly d: PerpsDeps) {
     const std = new Set(PERPS_FUNDING_DEFAULTS.nominals.map(String))
@@ -478,6 +514,7 @@ export class PerpsService {
 
   /** use another open account (when several hold funds) */
   async select(index: number) {
+    this.invalidate()
     await this.change((v) => {
       for (const [i, x] of this.lastWorth) v.s.worth = { ...v.s.worth, [i]: x }
       if (v.book.record(index)?.state !== 'open') throw new Error('This account is not open')
@@ -674,13 +711,25 @@ export class PerpsService {
     const funded = a ? BigInt(s.funded[a.index] ?? '0') : 0n
     let summary: unknown = null
     let summaryError: string | undefined
+    /** when the summary shown was read (older than now when the last read failed: `summaryStale`) */
+    let summaryAt: number | undefined
+    let summaryStale: true | undefined
     if (a && o.balances) {
       try {
-        const x = await (await this.trader(v, a.index)).summary()
-        this.lastWorth.set(a.index, { usd: x.accountValueUsd, at: this.now() })
+        const x = await this.readSummary(v, a.index)
+        summaryAt = this.now()
+        this.lastWorth.set(a.index, { usd: x.accountValueUsd, at: summaryAt })
+        this.lastSummary.set(a.index, { summary: x, at: summaryAt })
         summary = x
       } catch (e) {
-        summaryError = errMsg(e)
+        summaryError = isHlBusy(e) ? 'Hyperliquid is busy, retrying shortly' : errMsg(e)
+        // a failed read (mostly hl-proxy busy) is not an empty account: the last one read is shown, marked stale
+        const last = this.lastSummary.get(a.index)
+        if (last) {
+          summary = last.summary
+          summaryAt = last.at
+          summaryStale = true
+        }
       }
     }
     const fa = this.fundingAvailability()
@@ -697,6 +746,8 @@ export class PerpsService {
       others: book.all().filter((r) => r.state !== 'returned' && r.index !== a?.index).map((r) => ({ index: r.index, address: r.address, state: r.state, ...this.worth(v, r.index) })),
       summary,
       summaryError,
+      ...(summaryAt !== undefined ? { summaryAt } : {}),
+      ...(summaryStale ? { summaryStale } : {}),
       jobs: [...s.jobs].sort((x, y) => y.createdAt - x.createdAt).filter((j, i) => i < 30 || !TERMINAL.has(j.stage)).map((j) => {
         const error = this.stepErrors.get(j.id) ?? j.error
         // auto: a return that was not sent yet, and is tried again without the user
@@ -715,6 +766,47 @@ export class PerpsService {
   async summary() {
     const { t } = await this.activeTrader()
     return t.summary()
+  }
+
+  /**
+   * The summary an open page shows: balances read now, open orders reused for ORDERS_TTL_MS unless the positions or
+   * balances moved since they were read (then they are read again, and the fills are due too). See ORDERS_TTL_MS.
+   */
+  private async readSummary(v: View, index: number): Promise<HlAccountSummary> {
+    const gen = this.slowGen
+    const t = await this.trader(v, index)
+    const c = { ...this.slow.get(index) }
+    const reuse = c.orders && this.now() - c.orders.at < ORDERS_TTL_MS ? c.orders.list : undefined
+    let x = await t.summary(reuse ? { openOrders: reuse } : {})
+    let shape = shapeOf(x)
+    if (reuse && c.shape !== undefined && c.shape !== shape) {
+      x = await t.summary()
+      shape = shapeOf(x)
+    }
+    if (c.shape !== undefined && c.shape !== shape) c.fills = undefined
+    if (!reuse || x.openOrders !== reuse) c.orders = { list: x.openOrders, at: this.now() }
+    c.shape = shape
+    // an action since this read began: what it read may be from before the action
+    if (gen === this.slowGen) this.slow.set(index, c)
+    return x
+  }
+
+  /** an action of this wallet: open orders and fills are read again by the next refresh */
+  private invalidate() {
+    this.slowGen++
+    this.slow.clear()
+  }
+
+  /** an action that a refused read (hl-proxy busy / rate limit) stopped says so plainly; the cache is dropped either way */
+  private async acting<T>(what: string, fn: () => Promise<T>): Promise<T> {
+    try {
+      return await fn()
+    } catch (e) {
+      if (isHlBusy(e)) throw Object.assign(new Error(busyText(what)), { code: 'HL_BUSY' })
+      throw e
+    } finally {
+      this.invalidate()
+    }
   }
 
   // ---------------------------------------------------------------- spot (same one-time account, hlSpot.ts)
@@ -755,6 +847,10 @@ export class PerpsService {
    * needs from the perps balance to the spot balance (usdClassTransfer) before it is placed.
    */
   async spotOrder(r: OrderRequest, account?: string) {
+    return this.acting('placed', () => this.spotOrderNow(r, account))
+  }
+
+  private async spotOrderNow(r: OrderRequest, account?: string) {
     const { t } = await this.activeTrader(account)
     const m = t.market(r.coin)
     let freeBase = 0
@@ -767,17 +863,34 @@ export class PerpsService {
     return this.order(checkSpotOrder(r, m, { freeBase, px }), t.address)
   }
 
-  async fills() {
+  /**
+   * The active account's last 50 fills. Read again at most every FILLS_TTL_MS, sooner after an action or when the
+   * positions moved (see ORDERS_TTL_MS); when a read fails, the last list read is returned.
+   */
+  async fills(): Promise<PerpsFill[]> {
     const v = await this.read()
     const a = this.active(v)
     if (!a) return []
-    const t = await this.trader(v, a.index)
-    const m = await this.markets()
-    const fills: any[] = await t.fills()
-    return fills.sort((x, y) => Number(y.time) - Number(x.time)).slice(0, 50).map((x) => ({
-      coin: x.coin, name: m.find(x.coin)?.name ?? x.coin, side: x.side === 'B' ? 'buy' : 'sell', px: Number(x.px), sz: Number(x.sz),
-      time: Number(x.time), fee: Number(x.fee ?? 0), builderFee: Number(x.builderFee ?? 0), closedPnl: Number(x.closedPnl ?? 0), dir: x.dir ?? '',
-    }))
+    const gen = this.slowGen
+    const cached = this.slow.get(a.index)?.fills
+    if (cached && this.now() - cached.at < FILLS_TTL_MS) return cached.list
+    let list: PerpsFill[]
+    try {
+      const t = await this.trader(v, a.index)
+      const m = await this.markets()
+      const fills: any[] = await t.fills()
+      list = fills.sort((x, y) => Number(y.time) - Number(x.time)).slice(0, 50).map((x) => ({
+        coin: x.coin, name: m.find(x.coin)?.name ?? x.coin, side: x.side === 'B' ? 'buy' as const : 'sell' as const, px: Number(x.px), sz: Number(x.sz),
+        time: Number(x.time), fee: Number(x.fee ?? 0), builderFee: Number(x.builderFee ?? 0), closedPnl: Number(x.closedPnl ?? 0), dir: x.dir ?? '',
+      }))
+    } catch (e) {
+      const last = cached?.list ?? this.lastFills.get(a.index)
+      if (last) return last
+      throw e
+    }
+    this.lastFills.set(a.index, list)
+    if (gen === this.slowGen) this.slow.set(a.index, { ...this.slow.get(a.index), fills: { list, at: this.now() } })
+    return list
   }
 
   // ---------------------------------------------------------------- funding
@@ -963,6 +1076,10 @@ export class PerpsService {
    * `confirmOrder(id)` then places exactly this order.
    */
   async orderPreview(r: OrderRequest, account?: string): Promise<OrderPreview> {
+    return this.acting('placed', () => this.previewNow(r, account))
+  }
+
+  private async previewNow(r: OrderRequest, account?: string): Promise<OrderPreview> {
     const { t, index } = await this.activeTrader(account)
     const { m, px, size, ctx } = await this.prepareOrder(r, t)
     const lots = lotSize(size, m.szDecimals)
@@ -990,6 +1107,10 @@ export class PerpsService {
 
   /** Step 2: place the order the user confirmed (same market, size and reference price; checked again before signing) */
   async confirmOrder(id: string) {
+    return this.acting('placed', () => this.confirmNow(id))
+  }
+
+  private async confirmNow(id: string) {
     const x = this.previews.get(id)
     if (!x || this.now() - x.at > ORDER_PREVIEW_TTL_MS) throw new Error('This order confirmation expired. Review the order again.')
     this.previews.delete(id)
@@ -1002,9 +1123,11 @@ export class PerpsService {
 
   /** place an order in one step (no confirmation; API / tests) */
   async order(r: OrderRequest, account?: string) {
-    const { t, index } = await this.activeTrader(account)
-    const { m, px, size } = await this.prepareOrder(r, t)
-    return this.placeOrder(r, t, index, m, px, size)
+    return this.acting('placed', async () => {
+      const { t, index } = await this.activeTrader(account)
+      const { m, px, size } = await this.prepareOrder(r, t)
+      return this.placeOrder(r, t, index, m, px, size)
+    })
   }
 
   /** orders share the account's trading lease; the end of the session needs it alone (no order may land on a closed account) */
@@ -1092,18 +1215,15 @@ export class PerpsService {
   }
 
   async cancel(coin: string, oid: number) {
-    const { t } = await this.activeTrader()
-    return t.cancel(coin, Number(oid))
+    return this.acting('cancelled', async () => (await this.activeTrader()).t.cancel(coin, Number(oid)))
   }
 
   async cancelAll() {
-    const { t } = await this.activeTrader()
-    return t.cancelAll()
+    return this.acting('cancelled', async () => (await this.activeTrader()).t.cancelAll())
   }
 
   async closePosition(coin: string, size?: number, account?: string) {
-    const { t } = await this.activeTrader(account)
-    return t.closePosition(coin, size ? { size } : {})
+    return this.acting('closed', async () => (await this.activeTrader(account)).t.closePosition(coin, size ? { size } : {}))
   }
 
   // ---------------------------------------------------------------- return to the vault
@@ -1124,6 +1244,14 @@ export class PerpsService {
    * time 5-60 min later (PERPS-A.md 5); 'now' sends it at once. The account keeps trading.
    */
   async returnFunds(o: { amount: string; timing?: 'now' | 'private'; index?: number; account?: string }) {
+    try {
+      return await this.returnFundsNow(o)
+    } finally {
+      this.invalidate()
+    }
+  }
+
+  private async returnFundsNow(o: { amount: string; timing?: 'now' | 'private'; index?: number; account?: string }) {
     const v = await this.read()
     const index = o.index ?? this.active(v)?.index
     const rec = index === undefined ? undefined : v.book.record(index)
@@ -1185,6 +1313,14 @@ export class PerpsService {
    * (privately timed unless 'now'). Without another open account, the next funding uses a fresh one.
    */
   async endSession(o: { timing?: 'now' | 'private'; account?: string } = {}) {
+    try {
+      return await this.endSessionNow(o)
+    } finally {
+      this.invalidate()
+    }
+  }
+
+  private async endSessionNow(o: { timing?: 'now' | 'private'; account?: string } = {}) {
     const a = this.active(await this.read())
     if (!a) throw new Error('No active session')
     this.same(a, o.account)

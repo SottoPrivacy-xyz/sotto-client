@@ -371,7 +371,7 @@ function setup(shared = true) {
   return { c, actions, book, settled, req: (m: string, p?: unknown) => c.handle(SITE, { method: m, params: p }) }
 }
 
-test('Sotto Connect: a swap, a quick buy and a quick sell reach onAction with their USD value', async () => {
+test('Sotto Connect: a swap into a meme (no session), a quick buy and a quick sell reach onAction as meme trades with their USD value', async () => {
   const x = setup()
   let wait = x.settled()
   await x.req('sotto_connect', { wantBalances: true })
@@ -381,7 +381,8 @@ test('Sotto Connect: a swap, a quick buy and a quick sell reach onAction with th
   wait = x.settled()
   await x.req('sotto_swap', { tokenIn: WHYPE, tokenOut: MEME, amountIn: (2n * E18).toString() })
   await wait
-  assert.deepEqual(x.actions[0], { kind: 'swap', usd: 80 })
+  // a plain swap of HYPE into a meme (the Onchain terminal without a trading session) is a meme buy too
+  assert.deepEqual(x.actions[0], { kind: 'memeBuy', usd: 80 })
   await x.req('sotto_startSession', { maxSpendUsd: 1000, ttlSec: 600, kinds: ['ticket'] })
   wait = x.settled()
   await x.req('sotto_ticket', { side: 'buy', token: MEME, amountIn: (E18 / 2n).toString() })
@@ -393,9 +394,8 @@ test('Sotto Connect: a swap, a quick buy and a quick sell reach onAction with th
   assert.equal(x.actions[2].kind, 'memeSell')
   assert.ok(Math.abs(((x.actions[2] as { usd?: number }).usd ?? 0) - 20 / 0.997) < 1e-6)
   const s = (await x.req(REWARDS_METHOD)) as ReturnType<typeof rewardStatus>
-  assert.equal(s.tasks.find((t) => t.id === 'swap-volume')!.value, 80)
-  assert.equal(s.tasks.find((t) => t.id === 'swap-volume')!.points, 80)
-  assert.ok(s.tasks.find((t) => t.id === 'meme-volume')!.value > 40)
+  assert.equal(s.tasks.find((t) => t.id === 'swap-volume')!.value, 0)
+  assert.equal(s.tasks.find((t) => t.id === 'meme-volume')!.value, 100)
   assert.equal(s.tasks.find((t) => t.id === 'meme-round')!.done, true)
 })
 
@@ -425,4 +425,17 @@ test('without onAction / extraMethods (the feature not built in) nothing changes
   const x = setup()
   const bare = new SottoConnect({ ...(x.c as unknown as { b: ConnectBackend }).b, extraMethods: undefined, onAction: undefined }, { officialDomains: ['sottoprivacy.xyz'], dev: false })
   await assert.rejects(() => bare.handle(SITE, { method: REWARDS_METHOD }), (e: { code?: number }) => e.code === 4200)
+})
+
+test('swapKind: HYPE into a token outside the built-in list is a meme buy, the reverse a meme sell, anything else a swap', async () => {
+  const { swapKind } = await import('../src/actions')
+  const dep = { WHYPE: '0xbA876237B0F021A6c6D852d6c26E107997cC5E81', USDC: '0xb47c4C8F73F009CC0C0d3f92B388d13E293F0B65' }
+  const meme = '0x4aF512645A5468aA89652e993ee4C9bA62739012'
+  const kHYPE = '0x248888D396A546A69A188f3Deb476964e581E9d0'
+  assert.equal(swapKind(99901, dep, dep.WHYPE, meme), 'memeBuy')
+  assert.equal(swapKind(99901, dep, meme.toLowerCase(), dep.WHYPE.toLowerCase()), 'memeSell')
+  assert.equal(swapKind(99901, dep, dep.WHYPE, dep.USDC), 'swap')
+  assert.equal(swapKind(99901, dep, kHYPE, dep.WHYPE), 'swap')
+  assert.equal(swapKind(99901, dep, dep.USDC, meme), 'swap')
+  assert.equal(swapKind(99901, null, dep.WHYPE, meme), 'swap')
 })

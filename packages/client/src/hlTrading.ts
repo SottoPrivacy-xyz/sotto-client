@@ -992,10 +992,13 @@ export class HlTrader {
     return out
   }
 
-  /** everything the trading screen shows, in one call */
-  async summary(): Promise<HlAccountSummary> {
+  /**
+   * Everything the trading screen shows, in one call. `openOrders`: a list the caller read a moment ago (a screen that
+   * refreshes often re-reads them less often: weight 20 per dex against 2 for the balances). Cap checks never pass one.
+   */
+  async summary(o: { openOrders?: HlOpenOrder[] } = {}): Promise<HlAccountSummary> {
     const dexes = ['', ...this.dexes]
-    const [perps, spot, openOrders] = await Promise.all([Promise.all(dexes.map((d) => this.perpBalance(d))), this.spotBalances(), this.openOrders()])
+    const [perps, spot, openOrders] = await Promise.all([Promise.all(dexes.map((d) => this.perpBalance(d))), this.spotBalances(), o.openOrders ?? this.openOrders()])
     const perpNotionalUsd = perps.reduce((a, p) => a + p.positions.reduce((b, x) => b + Math.abs(x.positionValue), 0), 0)
     const spotExposureUsd = spot.filter((b) => b.coin !== 'USDC').reduce((a, b) => a + b.usdValue, 0)
     const pending = openOrders.filter((o) => !o.reduceOnly && !o.isTrigger && (this.markets.find(o.coin)?.kind === 'perp' || o.side === 'buy'))

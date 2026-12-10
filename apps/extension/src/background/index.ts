@@ -185,6 +185,9 @@ function switchedIdentity() {
   hyperEvms.clear()
   connect.balancesChanged()
   startOrders()
+  // the new account's private side comes up now (device cache + delta sync) and its ML-KEM key goes into the key
+  // directory: without this an added / selected account could not be paid until the next unlock or browser start
+  startPrivate()
 }
 
 /** another wallet is selected: its keys differ, so the per-network services start over and sites hear about it */

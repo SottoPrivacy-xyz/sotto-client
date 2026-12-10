@@ -118,6 +118,11 @@ export interface SottoQuote {
   feeAmount: string
   /** the relayer fee: the MOST the swap pays from a private WHYPE note (absent: it is part of amountIn) */
   gasFee?: string
+  /**
+   * nothing can pay the relayer fee: no private WHYPE note, and tokenIn is not a token the fee can be taken in. The swap
+   * would be refused (5003 / -32602 NO_FEE_FUNDS): show it before the click
+   */
+  noFeeFunds?: true
   /** how many transactions the swap may take when it is more than one (notes are merged first) */
   transactions?: number
   route: string

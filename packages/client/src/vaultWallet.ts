@@ -66,6 +66,7 @@ import { findBestRoute, type Route, type RouteExecution } from './uniswap'
 import { kyberRoute, kyberBuild } from './kyber'
 import { launchpadVenueRoutes } from './venues/launchpads'
 import { v4TwoHopRoutes } from './venues/twoHopV4'
+import { v4PairQuotes } from './venues/v4Pairs'
 import type { Recipient } from './wallet'
 import {
   defaultPrivacyConfig, splitStandard, randomDelayMs, checkWithdrawal, anonymityWarnings, roundExitAmount, exactAmountWarning,
@@ -718,8 +719,14 @@ export class SottoVaultWallet {
       this.priceGuard = new PriceGuard({
         whype: this.dep.WHYPE, usdc: this.dep.USDC, ...(o.priceGuard ?? {}),
         quote: async (tokenIn, tokenOut, net) => {
-          const rs = await this.onChainRoutes(this.client, tokenIn, tokenOut, net, true)
-          return new Map(rs.map((r) => [`${r.venue}:${r.description}`, r.amountOut]))
+          const [rs, v4] = await Promise.all([
+            this.onChainRoutes(this.client, tokenIn, tokenOut, net, true),
+            // plain v4 pools of the pair (often paired with native HYPE: UBTC, stocks, ...) found and quoted on chain
+            this.dep.chainId === 99901
+              ? v4PairQuotes({ client: this.client, tokenIn, tokenOut, amountIn: net, whype: this.dep.WHYPE }).catch(() => new Map<string, bigint>())
+              : new Map<string, bigint>(),
+          ])
+          return new Map([...rs.map((r) => [`${r.venue}:${r.description}`, r.amountOut] as [string, bigint]), ...v4])
         },
       })
     this.quotes = new QuoteBook({
@@ -2092,14 +2099,18 @@ export class SottoVaultWallet {
     return r
   }
 
-  /** amounts of `token` this wallet already made public: its notes' amounts (deposits, swap outputs, returns) + history */
+  /**
+   * amounts of `token` this wallet already made public: its own notes' amounts (deposits, swap outputs, returns) + its
+   * public history. Not: notes others sent privately (mainnet 2026-12-10: a received 1 wNVDAx was flagged "already
+   * public"), private sends and merges.
+   */
   private async publicAmounts(token: Address): Promise<bigint[]> {
     const t = getAddress(token)
     const out: bigint[] = []
     try {
-      for (const n of (await this.notes(t)).notes) out.push(n.amount)
+      for (const n of (await this.notes(t)).notes) if (!n.received) out.push(n.amount)
     } catch {}
-    for (const h of await this.localHistory()) if (h.token && isAddressEqual(h.token as Address, t)) out.push(BigInt(h.amount))
+    for (const h of await this.localHistory()) if (h.token && h.type !== 'send' && h.type !== 'merge' && isAddressEqual(h.token as Address, t)) out.push(BigInt(h.amount))
     for (const d of await this.depositRecords()) if (isAddressEqual(d.token, t)) out.push(BigInt(d.amount))
     return out
   }
@@ -3250,9 +3261,14 @@ export class SottoVaultWallet {
   // ---------------------------------------------------------------- internals
 
   /** the WHYPE note kept as gas note: the smallest WHYPE note that pays at least a few relayer fees */
-  private gasNoteOf(all: Note[], gasFee: bigint, exclude = new Set<string>()): Note | undefined {
+  private gasNoteOf(all: Note[], gasFee: bigint, exclude = new Set<string>(), takeTicket = false): Note | undefined {
     const w = assetOf(this.dep.WHYPE)
-    return all.filter((n) => n.asset === w && n.amount >= gasFee && !exclude.has(n.commitment.toString()) && !this.isReserved(n)).sort(byAmountDesc).reverse()[0]
+    const ok = all.filter((n) => n.asset === w && n.amount >= gasFee && !exclude.has(n.commitment.toString()) && !this.pending.has(n.commitment.toString()))
+    const free = ok.filter((n) => !this.isReserved(n)).sort(byAmountDesc).reverse()[0]
+    // a user's action may take a note a ready ticket holds (the ticket dies, upkeep drops it): the fee stays hidden
+    // instead of failing for a token the relayer cannot price (mainnet 2026-12-10: 0.147 private WHYPE sat in quick-buy
+    // tickets, a wNVDAx send was refused "the relay cannot take its fee in this token")
+    return free ?? (takeTicket ? ok.sort(byAmountDesc).reverse()[0] : undefined)
   }
 
   /** main notes of a token: for WHYPE, without the reserved gas note (when there is more than one note) */
@@ -3269,10 +3285,10 @@ export class SottoVaultWallet {
    * Relayer payment: a WHYPE gas note that is not one of `mainInputs` (asset stays hidden), or null when there is
    * none and the fee has to come from the main notes.
    */
-  private async gasPlan(_token: Address, kind: VaultKind, mainInputs: Note[], all: Note[]): Promise<FeePlan | null> {
+  private async gasPlan(_token: Address, kind: VaultKind, mainInputs: Note[], all: Note[], takeTicket = false): Promise<FeePlan | null> {
     const gasFee = await this.fee(this.dep.WHYPE, kind)
     this.lastGasFee = gasFee
-    const g = this.gasNoteOf(all, gasFee, new Set(mainInputs.map((n) => n.commitment.toString())))
+    const g = this.gasNoteOf(all, gasFee, new Set(mainInputs.map((n) => n.commitment.toString())), takeTicket)
     return g ? { gasInput: g, gasFee, fee: 0n } : null
   }
 
@@ -3449,7 +3465,8 @@ export class SottoVaultWallet {
     const gasFee = await this.fee(this.dep.WHYPE, kind)
     const w = assetOf(this.dep.WHYPE)
     const { notes } = await this.allNotes({ cached: true })
-    const ok = notes.some((n) => n.asset === w && n.amount >= gasFee && !this.isReserved(n) && !this.pending.has(n.commitment.toString()))
+    // a ticket's note counts: a user's action takes it back (gasNoteOf takeTicket)
+    const ok = notes.some((n) => n.asset === w && n.amount >= gasFee && !this.pending.has(n.commitment.toString()))
     if (ok) return { via: 'gas-note', fee: gasFee, feeToken: getAddress(this.dep.WHYPE) }
     return { via: 'token', fee: await this.fee(token, kind), feeToken: getAddress(token) }
   }
@@ -3483,8 +3500,10 @@ export class SottoVaultWallet {
     /** how many merges until it can be paid; null = never. With a gas note each fee comes out of one */
     const merges = (byGasNote: boolean, fee: bigint, mergeFee: bigint): number | null => {
       let ns: N[] = desc(notes)
-      // a gas note a background preparation holds is taken back for a user's action
-      const gasNotes = known.filter((n) => n.asset === assetOf(whype) && !this.isReserved(n) && !this.pending.has(n.commitment.toString()))
+      // a gas note a background preparation holds is taken back for a user's action; a ticket's note only when no other
+      const usable = known.filter((n) => n.asset === assetOf(whype) && !this.pending.has(n.commitment.toString()))
+      const unticketed = usable.filter((n) => !this.isReserved(n))
+      const gasNotes = byGasNote && !unticketed.some((n) => n.amount >= fee) ? usable : unticketed
       let gas: N[] = isW ? ns : gasNotes
       for (let m = 0; m <= notes.length; m++) {
         if (!byGasNote) {
@@ -3605,6 +3624,12 @@ export class SottoVaultWallet {
           all = notAvoided(all)
           return choose()
         }
+      }
+      // still none: a user's action takes a WHYPE note a ticket holds rather than reveal the token or fail
+      if (!o.reserve && !o.background && !o.noPreempt && !capInToken) {
+        const ins = pick(notes, amount)
+        const plan = ins && (await this.gasPlan(token, kind, ins, all, true))
+        if (ins && plan) return { ins, plan }
       }
       // no free gas note: the fee would come from the main notes and reveal the token
       if (o.noVisibleFee) {

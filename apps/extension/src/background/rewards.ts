@@ -17,7 +17,7 @@
  */
 import { createPublicClient, createWalletClient, defineChain, getAddress, http, parseUnits, zeroAddress, type Address, type Hex } from 'viem'
 import { RewardBook, REWARDS_USER_ABI, rewardsConnectMethods, stationClaimPhases, withdrawOwedCalldata, type StationClaimPhase } from '@sotto/wallet-core/rewards'
-import type { DoneAction } from '@sotto/wallet-core/actions'
+import { swapKind, type DoneAction } from '@sotto/wallet-core/actions'
 import type { ConnectBackend } from '@sotto/wallet-core/connect'
 import type { NetworkConfig } from '../shared/networks'
 
@@ -171,7 +171,10 @@ export function extensionRewards(d: ExtensionRewardsDeps) {
         case 'unshield':
           return record({ kind: 'withdraw', fresh: !k.owns(String(a.to)), usd: await usdOf(getAddress(String(a.token)), amountOf(a)) })
         case 'swapPrivate':
-          return record({ kind: 'swap', usd: await usdOf(d.tokenAddress(n, a.tokenIn), amountOf(a)) })
+          {
+            const tin = d.tokenAddress(n, a.tokenIn)
+            return record({ kind: swapKind(n.chainId, n.private?.deployment, tin, d.tokenAddress(n, a.tokenOut)), usd: await usdOf(tin, amountOf(a)) })
+          }
         case 'buyFast':
           return record({ kind: 'memeBuy', usd: await usdOf(d.tokenAddress(n, 'WHYPE'), amountOf(a, 18)) })
         case 'sellFast': {
@@ -187,7 +190,7 @@ export function extensionRewards(d: ExtensionRewardsDeps) {
           const token = action === 'prepareSwap' ? d.tokenAddress(n, a.tokenIn) : getAddress(String(a.token))
           const amount = amountOf(a)
           const fresh = action === 'prepareUnshield' ? !k.owns(String(a.to)) : false
-          const kind = action === 'prepareSend' ? 'send' : action === 'prepareSwap' ? 'swap' : 'withdraw'
+          const kind = action === 'prepareSend' ? 'send' : action === 'prepareSwap' ? swapKind(n.chainId, n.private?.deployment, token, d.tokenAddress(n, a.tokenOut)) : 'withdraw'
           prepared.set(id, async () => {
             const usd = await usdOf(token, amount)
             return kind === 'withdraw' ? { kind, fresh, usd } : { kind, usd }

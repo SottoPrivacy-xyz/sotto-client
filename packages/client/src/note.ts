@@ -1,6 +1,6 @@
 import { concatBytes } from '@noble/hashes/utils'
 import { SottoKeys, ShieldedAddress, pqPubkeyOf, noteKeysOf } from './keys'
-import { encryptNote, encryptSelfNote, encryptSelfNoteLong, encryptNoteHybrid, decryptNoteAny, hybridNoteNoise, selfNoteWritesEnabled, NOISE_X25519_KEY, UNIFORM_NOTES } from './encryption'
+import { encryptNote, encryptSelfNote, encryptSelfNoteLong, encryptNoteHybrid, openNote, hybridNoteNoise, selfNoteWritesEnabled, NOISE_X25519_KEY, UNIFORM_NOTES } from './encryption'
 import { poseidon, poseidonV2, randomField, bigIntToBytes, bytesToBigInt } from './utils'
 import { MAIN_KEY_INDEX } from './constants'
 
@@ -35,6 +35,8 @@ export class Note {
   asset?: bigint
   owner?: SottoKeys
   recipient?: ShieldedAddress
+  /** found by the scan as a note someone else sealed to this wallet (hybrid / x25519), not one of its own self-notes */
+  received?: boolean
 
   constructor(opts: {
     amount?: bigint
@@ -152,8 +154,9 @@ export class Note {
    * only known on execution; the real amount is public in the pool's Shielded event and served by the indexer.
    */
   static tryDecrypt(keys: SottoKeys, data: string, commitment: bigint, index: number, shieldAmount?: bigint): Note | null {
-    const p = decryptNoteAny(noteKeysOf(keys), data)
-    if (!p) return null
+    const opened = openNote(noteKeysOf(keys), data)
+    if (!opened) return null
+    const p = opened.plaintext
     const v1 = p.length === PLAIN_V1 && p[0] === VERSION
     const v2 = p.length === PLAIN_V2 && p[0] === VERSION_VAULT
     if (!v1 && !v2) return null
@@ -165,6 +168,9 @@ export class Note {
       index,
       asset: v2 ? bytesToBigInt(p.slice(67, 87)) : undefined,
     })
+    // sealed to this wallet's public keys by someone else (not with its own self-note key): a private payment, whose
+    // amount was never public (privacy hints must not treat it as one)
+    if (opened.kind === 'hybrid' || opened.kind === 'x25519') note.received = true
     if (note.commitment === commitment) return note
     if (shieldAmount !== undefined && shieldAmount > 0n) {
       note.amount = shieldAmount

@@ -44,6 +44,9 @@ export function createHlProxyServer(cfg: HlProxyServerConfig = {}): { server: Se
       'access-control-allow-origin': cfg.corsOrigin ?? '*',
       'access-control-allow-headers': 'content-type',
       'access-control-allow-methods': 'POST, GET, OPTIONS',
+      // the browser may read Retry-After only when it is exposed (cross-origin)
+      'access-control-expose-headers': 'retry-after',
+      ...(r.retryAfter !== undefined ? { 'retry-after': String(r.retryAfter) } : {}),
     })
     res.end(r.body)
   }
@@ -67,7 +70,10 @@ export function createHlProxyServer(cfg: HlProxyServerConfig = {}): { server: Se
       if (req.method === 'GET' && path === '/health') return reply(res, { status: 200, body: JSON.stringify({ ok: true, ws: mux?.stats() ?? null }) })
       if (req.method !== 'POST' || (path !== '/info' && path !== '/exchange')) return err(res, 404, 'not found')
       const limiter = path === '/info' ? infoLimit : exchangeLimit
-      if (limiter.limited(client(req))) return err(res, 429, 'slow down')
+      const who = client(req)
+      if (limiter.limited(who)) {
+        return reply(res, { status: 429, body: JSON.stringify({ error: 'slow down' }), retryAfter: Math.max(1, Math.ceil(limiter.retryAfterMs(who) / 1000)) })
+      }
       const body = await readBody(req)
       if (body === null) return err(res, 413, 'body too large')
       return reply(res, path === '/info' ? await proxy.info(body) : await proxy.exchange(body))

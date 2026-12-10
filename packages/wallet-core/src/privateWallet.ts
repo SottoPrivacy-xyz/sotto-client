@@ -614,6 +614,37 @@ export class VaultWalletAdapter implements PrivateWallet {
     return this.w.spendPreview(token, kind, amount)
   }
 
+  /**
+   * The most of `token` a send / withdrawal can move (a form's "Max"): the whole private balance when a WHYPE gas note
+   * pays the relayer fee, else the balance less the fee taken from it (WHYPE / USDC, merges included). `noFeeFunds`:
+   * nothing can pay the fee (no private WHYPE, a token the relayer fee cannot be taken in) — the amount is the balance.
+   */
+  async maxSpend(token: Address, kind: 'transfer' | 'withdraw' | 'withdraw_gas'): Promise<{ amount: bigint; fee: bigint; feeToken: Address | null; noFeeFunds?: true }> {
+    const held = (await this.w.balances()).find((b) => b.token.toLowerCase() === token.toLowerCase())?.balance ?? 0n
+    if (held <= 0n) return { amount: 0n, fee: 0n, feeToken: null }
+    let amount = held
+    for (let i = 0; i < 3; i++) {
+      let p: Awaited<ReturnType<SottoVaultWallet['spendPreview']>>
+      try {
+        p = await this.w.spendPreview(token, kind, amount)
+      } catch (e) {
+        if ((e as { code?: unknown })?.code === 'RELAYER_FEE_UNPRICEABLE' || /RELAYER_FEE_UNPRICEABLE|cannot price this token|cannot bound a relayer fee/i.test(String((e as Error)?.message))) {
+          return { amount: held, fee: 0n, feeToken: null, noFeeFunds: true }
+        }
+        throw e
+      }
+      const fromToken = p.feeToken.toLowerCase() === token.toLowerCase() ? p.fee : 0n
+      if (!p.short && amount + fromToken <= held) return { amount, fee: p.fee, feeToken: p.feeToken }
+      // the fee does not come out of this token: nothing to leave room for (the send itself says what is missing)
+      if (!fromToken) return { amount, fee: p.fee, feeToken: p.feeToken }
+      const next = held - fromToken
+      if (next <= 0n) return { amount: 0n, fee: p.fee, feeToken: p.feeToken }
+      if (next >= amount) break
+      amount = next
+    }
+    return { amount, fee: 0n, feeToken: null }
+  }
+
   spendOutcome(a: SpendFingerprints & { hash?: Hex }) {
     return this.w.spendOutcome(a)
   }

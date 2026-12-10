@@ -23,7 +23,8 @@ import type { Route } from './uniswap'
  * of an honest quote is the best one, so it is at least that bound. The check refuses when
  *   route.amountOut < bound · (1 − tolerance),  tolerance = max(slippage / 2, 0.5 %)
  * after re-reading the ladder once if the cached one was not fresh, so a price that just moved is not refused.
- * A pair with no independently quotable venue (e.g. KyberSwap-only) is refused by default (`unverified: 'refuse'`).
+ * A pair without a venue of its own is bounded through WHYPE (viaWhype); one with no independently quotable venue
+ * either way (e.g. KyberSwap-only) is refused by default (`unverified: 'refuse'`).
  */
 export class PriceCheckError extends Error {
   readonly code = 'PRICE_CHECK'
@@ -154,6 +155,20 @@ export class PriceGuard {
     return best
   }
 
+  /**
+   * The bound through WHYPE for a pair without a venue of its own (USDC -> UBTC, a stock -> USDC, ...): the first leg's
+   * bound fed into the second leg's. Each leg's bound is below that leg's best output and the second leg is increasing,
+   * so the composition is below what tokenIn -> WHYPE -> tokenOut gives, which the best route gives at least.
+   * 0 when either side is WHYPE or a leg has no venue.
+   */
+  private async viaWhype(tokenIn: Address, tokenOut: Address, amountIn: bigint): Promise<bigint> {
+    const w = this.o.whype
+    if (isAddressEqual(tokenIn, w) || isAddressEqual(tokenOut, w)) return 0n
+    const mid = PriceGuard.bound(await this.curve(tokenIn, w), amountIn)
+    if (mid === 0n) return 0n
+    return PriceGuard.bound(await this.curve(w, tokenOut), mid)
+  }
+
   /** throws PriceCheckError unless `route.amountOut` is within tolerance of the independent bound */
   async check(route: Route, slippageBps: number): Promise<{ bound: bigint; toleranceBps: number }> {
     const tol = this.toleranceBps(slippageBps)
@@ -172,6 +187,8 @@ export class PriceGuard {
       c = await this.curve(route.tokenIn, route.tokenOut, 0).catch(() => c)
       bound = PriceGuard.bound(c, route.amountIn)
     }
+    // no venue of the pair itself: through WHYPE (tokenIn -> WHYPE -> tokenOut), see viaWhype
+    if (bound === 0n) bound = await this.viaWhype(route.tokenIn, route.tokenOut, route.amountIn).catch(() => 0n)
     if (bound === 0n) {
       if (this.o.unverified === 'allow') return { bound, toleranceBps: tol }
       throw new PriceCheckError('Price check: no on-chain venue of this pair could be quoted independently; the trade was not sent', { quoted: route.amountOut, bound, toleranceBps: tol, reason: 'unverified' })

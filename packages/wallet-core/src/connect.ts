@@ -23,7 +23,7 @@ import { orderRequest } from './perpsActions'
 import { PERPS_PUBLIC_NOTE, type OrderRequest } from './perps'
 import { isSpotCoin } from './hlSpot'
 import { MAX_WATCHED_TOKENS, QuoteWatches, WATCH_TTL_MS, parseTag, type ActOptions, type ActionMark, type ActionTiming, type TradePath, type Watcher } from './speed'
-import { usdOrUndefined, type DoneAction } from './actions'
+import { swapKind, usdOrUndefined, type DoneAction } from './actions'
 import { DAPP_EVENTS, dappOriginAllowed } from './connectDapps'
 import { DappConnect } from './connectDappTier'
 
@@ -630,6 +630,14 @@ const noHlAnswer = (e: unknown) =>
   /^hyperliquid exchange [25]\d\d|^unexpected response|fetch failed|failed to fetch|networkerror|timed? ?out|abort|econnreset|socket/i.test(String((e as Error)?.message ?? e)) &&
   !((e as Error)?.name === 'HlActionError' && !/^unexpected response/.test((e as Error).message))
 
+/**
+ * No private WHYPE note can pay the relayer fee and the spent token cannot pay it either (client library RelayGuardError
+ * RELAYER_FEE_UNPRICEABLE, or the wallet's own "the relayer cannot price this token"): the user has to get some HYPE first
+ */
+export const noFeeFunds = (e: unknown) =>
+  (e as { code?: unknown })?.code === 'RELAYER_FEE_UNPRICEABLE' ||
+  /RELAYER_FEE_UNPRICEABLE|relayer cannot price this token|cannot bound a relayer fee/i.test(String((e as Error)?.message ?? ''))
+
 /** any thrown value -> the spec's error codes (messages only: never a stack, never a key) */
 export function connectError(e: unknown): ProviderRpcError {
   if (e instanceof ProviderRpcError) return e
@@ -651,6 +659,9 @@ export function connectError(e: unknown): ProviderRpcError {
   if ((e as any)?.code === 'NOTES_COOLDOWN' && Number.isFinite(Number((e as any)?.retryAfter))) {
     return rpcError(ERR.serviceUnavailable, msg, { reason: 'NOTES_COOLDOWN', retryAfter: Number((e as any).retryAfter) })
   }
+  // the fee would have to be paid in a token the relayer cannot be held to (not WHYPE / USDC) because there is no private
+  // WHYPE note to pay it from: nothing was sent, and trying again never helps (it was 5003 "try again in a minute")
+  if (noFeeFunds(e)) return rpcError(ERR.invalidParams, msg, { reason: 'NO_FEE_FUNDS' })
   if (name === 'RelayGuardError') return rpcError(ERR.serviceUnavailable, `Relayer refused by the wallet's checks: ${msg}`)
   // a relayer fee that would be paid in the token itself (no free private HYPE): only with the user's explicit yes
   if ((e as any)?.code === 'FEE_TOKEN_VISIBLE' || /No free private HYPE for the relayer fee/i.test(msg)) return rpcError(ERR.invalidParams, msg, { reason: 'FEE_TOKEN_VISIBLE' })
@@ -1344,12 +1355,18 @@ export class SottoConnect {
     const q = await this.quote(origin, net, parseToken(p.tokenIn, 'tokenIn'), parseToken(p.tokenOut, 'tokenOut'), parseAmount(p.amountIn, 'amountIn'), parseSlippage(p.slippageBps), true)
     // the most the swap pays the relayer from a private HYPE note (the limit it keeps to); else the fee is in amountIn.
     // Not known yet: the fee itself, or why there is none
-    const gasFee = net.whype && !this.feeIncluded(q) ? q.limit?.cap.fee || (await this.wallet(net.chainId).fee(net.whype, 'swap')) : undefined
+    // No fee known: either the relayer could not be asked, or nothing can pay it (no private WHYPE note, and a token the
+    // relayer fee cannot be taken in). The second is said now (`noFeeFunds`), before the click, instead of a "network fee
+    // up to … HYPE" for HYPE the wallet does not have
+    const w = this.wallet(net.chainId)
+    const unpaid = !!net.whype && !this.feeIncluded(q) && !q.limit?.cap.fee && !!w.spendPreview &&
+      (await w.spendPreview(q.tokenIn, 'swap', q.limit?.amountIn ?? q.spent).then(() => false, noFeeFunds))
+    const gasFee = net.whype && !this.feeIncluded(q) && !unpaid ? q.limit?.cap.fee || (await w.fee(net.whype, 'swap')) : undefined
     const merges = q.limit?.cap.merges ?? 0
     this.keep(q)
     return {
       quoteId: q.id, amountIn: q.spent.toString(), amountOut: q.amountOut.toString(), minOut: q.minOut.toString(), feeAmount: (((q.limit?.amountIn ?? q.spent) * SWAP_FEE_BPS) / 10_000n).toString(),
-      ...(gasFee !== undefined ? { gasFee: gasFee.toString() } : {}), ...(merges ? { transactions: merges + 1 } : {}), route: q.route, expiresAt: q.expiresAt,
+      ...(gasFee !== undefined ? { gasFee: gasFee.toString() } : {}), ...(unpaid ? { noFeeFunds: true } : {}), ...(merges ? { transactions: merges + 1 } : {}), route: q.route, expiresAt: q.expiresAt,
       ...(q.usd !== undefined ? { usd: Math.round(q.usd * 100) / 100 } : {}),
     }
   }
@@ -1377,15 +1394,48 @@ export class SottoConnect {
     }
     const w = this.wallet(net.chainId)
     const r = await this.authorizeSwap(origin, net, w, q)
-    try {
-      const res = await this.b.run(() => w.swap(q.tokenIn, q.tokenOut, q.amountIn, { slippageBps: q.slippageBps, onMark: this.marks(origin, tag), ...(q.limit ? { limit: q.limit } : {}) }))
+    const landing = this.landing(origin, tag)
+    const finished = () => {
       r?.commit()
       this.balancesChanged()
-      this.done(origin, async () => ({ kind: 'swap', usd: q.usd ?? (await this.usdValue(origin, q.tokenIn, q.spent)) }))
+      this.done(origin, async () => ({ kind: swapKind(net.chainId, { WHYPE: net.whype, USDC: net.usdc }, q.tokenIn, q.tokenOut), usd: q.usd ?? (await this.usdValue(origin, q.tokenIn, q.spent)) }))
+    }
+    try {
+      const res = await this.b.run(() => w.swap(q.tokenIn, q.tokenOut, q.amountIn, { slippageBps: q.slippageBps, onMark: landing.onMark, ...(q.limit ? { limit: q.limit } : {}) }))
+      finished()
       return { hash: res.hash, status: 'included', viaTicket: res.viaTicket, ...pathOf(res), expectedOut: q.amountOut.toString(), ...timingOf(res) }
     } catch (e) {
+      const hash = landing.landed(e)
+      if (hash) {
+        finished()
+        return { hash, status: 'included', confirmed: false, viaTicket: false, expectedOut: q.amountOut.toString() }
+      }
       this.ended(r, e)
       throw e
+    }
+  }
+
+  /**
+   * The marks of one trade (to the page as `sotto_progress`), watched for its landing. Once the relayer reported the
+   * transaction included, the trade is on chain: an error after that (the wallet's own receipt read, a sync, a service
+   * that is down for a moment) must not turn it into a failure on the page — it is a success whose balance refreshes
+   * later. `landed(e)` is the hash in that case; not when the wallet's own RPC saw the transaction revert.
+   */
+  private landing(origin: string, tag: string | undefined) {
+    const sink = this.marks(origin, tag)
+    let hash: string | undefined
+    let included = false
+    return {
+      onMark: (m: ActionMark) => {
+        if (m.hash) hash = m.hash
+        if (m.mark === 'included' || m.mark === 'confirmed') included = true
+        sink(m)
+      },
+      landed: (e: unknown): string | undefined => {
+        if (!included || !hash) return undefined
+        const why = [e, (e as { cause?: unknown })?.cause].map((x) => String((x as Error)?.message ?? '')).join(' ')
+        return /revert/i.test(why) ? undefined : hash
+      },
     }
   }
 
@@ -1718,16 +1768,25 @@ export class SottoConnect {
       } catch {}
       throw e
     }
-    try {
-      const res = await this.b.run(() => w.submitPrepared!(sp.id, { kinds: ['swap'], onMark: this.marks(origin, tag), ...(q.limit ? { limit: q.limit } : {}) }))
+    const landing = this.landing(origin, tag)
+    const finished = (amountIn: bigint) => {
       r?.commit()
       this.balancesChanged()
-      this.done(origin, async () => ({ kind: 'swap', usd: q.usd ?? (await this.usdValue(origin, sp.tokenIn, res.amountIn)) }))
+      this.done(origin, async () => ({ kind: swapKind(net.chainId, { WHYPE: net.whype, USDC: net.usdc }, sp.tokenIn, sp.tokenOut), usd: q.usd ?? (await this.usdValue(origin, sp.tokenIn, amountIn)) }))
+    }
+    try {
+      const res = await this.b.run(() => w.submitPrepared!(sp.id, { kinds: ['swap'], onMark: landing.onMark, ...(q.limit ? { limit: q.limit } : {}) }))
+      finished(res.amountIn)
       return {
         hash: res.hash, status: 'included', viaTicket: false, reproved: res.reproved, path: res.reproved ? 'fallback' : 'prepared',
         expectedOut: (res.amountOut ?? q.amountOut).toString(), amountIn: res.amountIn.toString(), ...timingOf(res),
       }
     } catch (e) {
+      const hash = landing.landed(e)
+      if (hash) {
+        finished(q.spent)
+        return { hash, status: 'included', confirmed: false, viaTicket: false, reproved: false, expectedOut: q.amountOut.toString(), amountIn: q.spent.toString() }
+      }
       this.ended(r, e)
       throw e
     }

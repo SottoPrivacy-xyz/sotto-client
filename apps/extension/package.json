@@ -1,7 +1,7 @@
 {
   "name": "@sotto/extension",
   "private": true,
-  "version": "1.0.16",
+  "version": "1.0.19",
   "type": "module",
   "description": "Browser-extension wallet (Chrome MV3). User-visible name and logo live in src/brand.ts.",
   "scripts": {

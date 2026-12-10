@@ -25,6 +25,8 @@ export interface ProxyReply {
   /** JSON text */
   body: string
   cached?: boolean
+  /** seconds a refused client should wait (503 busy / 429), sent as Retry-After */
+  retryAfter?: number
 }
 
 export interface HlProxyConfig {
@@ -228,6 +230,19 @@ export class WeightBudget {
     this.used = this.used.filter(([t]) => now - t < 60_000)
     return this.used.reduce((a, [, w]) => a + w, 0)
   }
+  /** ms until `weight` would fit again (0: now) */
+  retryAfterMs(weight: number, kind: 'info' | 'exchange', now = Date.now()): number {
+    if (this.perMinute <= 0) return 0
+    const cap = kind === 'exchange' ? this.perMinute : this.perMinute - this.exchangeReserve
+    let over = this.total(now) + weight - cap
+    if (over <= 0) return 0
+    for (const [t, w] of this.used) {
+      over -= w
+      if (over <= 0) return Math.max(0, t + 60_000 - now)
+    }
+    return 60_000
+  }
+
   /** take `weight` if available; info may not dip into the exchange reserve */
   take(weight: number, kind: 'info' | 'exchange', now = Date.now()): boolean {
     if (this.perMinute <= 0) return true
@@ -239,6 +254,8 @@ export class WeightBudget {
 }
 
 const json = (status: number, v: unknown): ProxyReply => ({ status, body: JSON.stringify(v) })
+/** 503 "proxy busy" with the seconds until the budget has room again (at least 1) */
+const busy = (ms: number): ProxyReply => ({ ...json(503, { error: 'proxy busy, retry shortly' }), retryAfter: Math.max(1, Math.ceil(ms / 1000)) })
 
 export function createHlProxy(cfg: HlProxyConfig = {}) {
   const upstream = (cfg.upstream ?? 'https://api.hyperliquid.xyz').replace(/\/+$/, '')
@@ -288,7 +305,7 @@ export function createHlProxy(cfg: HlProxyConfig = {}) {
       const pending = inflight.get(key)
       if (pending) return pending
     }
-    if (!budget.take(v.spec[2], 'info', now)) return json(503, { error: 'proxy busy, retry shortly' })
+    if (!budget.take(v.spec[2], 'info', now)) return busy(budget.retryAfterMs(v.spec[2], 'info', now))
     const p = forward('/info', v.req).then((r) => {
       if (cls && r.status === 200) {
         if (cache.size > 1000) cache.delete(cache.keys().next().value as string)
@@ -313,7 +330,7 @@ export function createHlProxy(cfg: HlProxyConfig = {}) {
       if (e instanceof BadRequest) return json(e.message === 'body too large' ? 413 : 400, { error: e.message })
       throw e
     }
-    if (!budget.take(v.weight, 'exchange')) return json(503, { error: 'proxy busy, retry shortly' })
+    if (!budget.take(v.weight, 'exchange')) return busy(budget.retryAfterMs(v.weight, 'exchange'))
     return forward('/exchange', v.req)
   }
 

@@ -112,6 +112,8 @@ function checkUniversalRouter(data: Hex, c: RouteCheckContext) {
     let recipient: Address
     let final = false
     switch (cmd) {
+      // V2 / V3 swaps: UR 2.1.x appends `uint256[] minHopPriceX36` (6 fields, uniswap.ts v2Input); the 5-field head
+      // decoded here is a prefix of both layouts and the recipient is word 0 in both
       case UR.V3_SWAP_EXACT_IN:
       case UR.V3_SWAP_EXACT_OUT:
         recipient = decodeOrThrow(() => decodeAbiParameters(parseAbiParameters('address, uint256, uint256, bytes, bool'), input), 'V3 swap')[0]
