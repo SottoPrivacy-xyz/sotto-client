@@ -14,7 +14,8 @@ import type { Route } from './uniswap'
  * Privacy: the independent reads never carry the user's amount. They quote the pair's on-chain venues at a FIXED
  * ladder of reference amounts (the same for every user and every trade size: 0.025 · 4^k HYPE, 1 · 4^k USDC; other
  * input tokens use the outputs of the WHYPE ladder), so the RPC learns that someone looks at this pair, as with a
- * pool-state read, but nothing about how much or for whom. No recipient, no adapter, no note data.
+ * pool-state read, but nothing about how much or for whom. No recipient, no adapter, no note data. A token without a WHYPE
+ * venue (EQNVDA trades only against USDC) takes its ladder from the outputs of the USDC ladder instead.
  *
  * Bound: an AMM venue's exact-input output out(a) is increasing and concave in a, with out(0) = 0. For a between two
  * ladder points a1 < a < a2 the chord is below the curve: out(a) >= out(a1) + (out(a2) - out(a1)) (a - a1) / (a2 - a1);
@@ -23,8 +24,9 @@ import type { Route } from './uniswap'
  * of an honest quote is the best one, so it is at least that bound. The check refuses when
  *   route.amountOut < bound · (1 − tolerance),  tolerance = max(slippage / 2, 0.5 %)
  * after re-reading the ladder once if the cached one was not fresh, so a price that just moved is not refused.
- * A pair without a venue of its own is bounded through WHYPE (viaWhype); one with no independently quotable venue
- * either way (e.g. KyberSwap-only) is refused by default (`unverified: 'refuse'`).
+ * A pair without a venue of its own is bounded through WHYPE (viaWhype), else through USDC (EQNVDA <-> WHYPE: EQNVDA only
+ * has a USDC pool); one with no independently quotable venue any way (e.g. KyberSwap-only) is refused by default
+ * (`unverified: 'refuse'`).
  */
 export class PriceCheckError extends Error {
   readonly code = 'PRICE_CHECK'
@@ -52,6 +54,13 @@ export interface PriceGuardOptions {
   ttlMs?: number
   /** readings younger than this are not re-read on a mismatch (default 2 s) */
   freshMs?: number
+  /**
+   * a reading older than ttlMs but younger than this still decides a check that it PASSES (stale-while-revalidate):
+   * a new reading is started in the background, the click does not wait for it (a cold ladder read takes 7-9 s on
+   * the public RPC, measured 2026-12-11). A check the old reading would refuse is always re-read first. Default 60 s:
+   * the window in which a price that rose since could let a quote below the new price pass (bounded by that move).
+   */
+  staleMs?: number
   /** minimum tolerance in bps (default 50) */
   minToleranceBps?: number
   /** a pair without any independently quotable venue: refuse (default) or let it through */
@@ -86,7 +95,7 @@ export class PriceGuard {
     this.o = {
       hypeLadder: ladder(HYPE / 40n), // 0.025 HYPE .. 1638 HYPE
       usdcLadder: ladder(10n ** 6n), // 1 .. 65,536 USDC
-      ttlMs: 30_000, freshMs: 2_000, minToleranceBps: 50, unverified: 'refuse', now: Date.now,
+      ttlMs: 30_000, freshMs: 2_000, staleMs: 60_000, minToleranceBps: 50, unverified: 'refuse', now: Date.now,
       ...o,
     }
   }
@@ -99,10 +108,17 @@ export class PriceGuard {
   private async ladderOf(tokenIn: Address): Promise<bigint[]> {
     if (isAddressEqual(tokenIn, this.o.whype)) return this.o.hypeLadder
     if (this.o.usdc && isAddressEqual(tokenIn, this.o.usdc)) return this.o.usdcLadder
-    // another token: what the WHYPE ladder buys of it (best venue per point), rounded to 2 significant digits
-    const buy = await this.curve(this.o.whype, tokenIn)
+    // another token: what the WHYPE ladder buys of it (best venue per point), rounded to 2 significant digits; a token
+    // with no WHYPE venue (EQNVDA: only a USDC pool): what the USDC ladder buys of it
+    const pts = await this.bought(this.o.whype, this.o.hypeLadder, tokenIn)
+    return pts.length || !this.o.usdc ? pts : this.bought(this.o.usdc, this.o.usdcLadder, tokenIn)
+  }
+
+  /** what each point of `ladder` (in `base`) buys of `token`, best venue, rounded to 2 significant digits */
+  private async bought(base: Address, ladder: bigint[], token: Address): Promise<bigint[]> {
+    const buy = await this.curve(base, token)
     const pts: bigint[] = []
-    for (const a of this.o.hypeLadder) {
+    for (const a of ladder) {
       let best = 0n
       for (const ps of buy.venues.values()) for (const p of ps) if (p.a === a && p.out > best) best = p.out
       if (best > 0n) pts.push(roundSig(best))
@@ -140,9 +156,46 @@ export class PriceGuard {
     return p
   }
 
-  /** warm the pair's reading in the background (quote book / quick trades watch a pair) */
-  prefetch(tokenIn: Address, tokenOut: Address): void {
-    void this.curve(tokenIn, tokenOut).catch(() => {})
+  /**
+   * warm the pair's reading (a quote is on screen, the quote book / quick trades watch a pair). `background`: the
+   * pair is only shown (a list row, a token page, a chosen swap pair): read one such pair at a time, after the reads
+   * of quotes and clicks, which never wait behind it; a pair whose reading is younger than ttlMs is not read again.
+   */
+  prefetch(tokenIn: Address, tokenOut: Address, o: { background?: boolean } = {}): void {
+    if (!o.background) {
+      void this.curve(tokenIn, tokenOut).catch(() => {})
+      return
+    }
+    const key = `${getAddress(tokenIn)}:${getAddress(tokenOut)}`
+    const c = this.cache.get(key)
+    if ((c && this.o.now() - c.at <= this.o.ttlMs) || this.inflight.has(key) || this.queued.has(key)) return
+    // the newest shown pairs first; an old backlog is dropped (the screen moved on)
+    this.queued.set(key, [tokenIn, tokenOut])
+    while (this.queued.size > 16) this.queued.delete(this.queued.keys().next().value!)
+    void this.drain()
+  }
+
+  /** pairs shown, waiting for their background reading */
+  private readonly queued = new Map<string, [Address, Address]>()
+  private draining = false
+
+  private async drain() {
+    if (this.draining) return
+    this.draining = true
+    try {
+      while (this.queued.size) {
+        // a click's or a quote's reading is running: wait (they need the RPC's budget more)
+        if (this.inflight.size) {
+          await Promise.allSettled([...this.inflight.values()])
+          continue
+        }
+        const [key, [a, b]] = [...this.queued.entries()].pop()!
+        this.queued.delete(key)
+        await this.curve(a, b).catch(() => {})
+      }
+    } finally {
+      this.draining = false
+    }
   }
 
   /** the independent lower bound of what `amountIn` (net) of tokenIn should give (0 = no venue) */
@@ -162,7 +215,11 @@ export class PriceGuard {
    * 0 when either side is WHYPE or a leg has no venue.
    */
   private async viaWhype(tokenIn: Address, tokenOut: Address, amountIn: bigint): Promise<bigint> {
-    const w = this.o.whype
+    return this.via(this.o.whype, tokenIn, tokenOut, amountIn)
+  }
+
+  /** viaWhype through another middle token (USDC); 0 when either side is `w` or a leg has no venue */
+  private async via(w: Address, tokenIn: Address, tokenOut: Address, amountIn: bigint): Promise<bigint> {
     if (isAddressEqual(tokenIn, w) || isAddressEqual(tokenOut, w)) return 0n
     const mid = PriceGuard.bound(await this.curve(tokenIn, w), amountIn)
     if (mid === 0n) return 0n
@@ -175,7 +232,14 @@ export class PriceGuard {
     const ok = (bound: bigint) => route.amountOut * 10_000n >= bound * BigInt(10_000 - tol)
     let c: Curve
     try {
-      c = await this.curve(route.tokenIn, route.tokenOut)
+      const key = `${getAddress(route.tokenIn)}:${getAddress(route.tokenOut)}`
+      const held = this.cache.get(key)
+      const age = held ? this.o.now() - held.at : Infinity
+      if (held && age > this.o.ttlMs && age <= this.o.staleMs) {
+        // stale but recent: decide on it when it passes, refresh behind the click (a refusal below re-reads first)
+        this.prefetch(route.tokenIn, route.tokenOut)
+        c = held
+      } else c = await this.curve(route.tokenIn, route.tokenOut)
     } catch {
       throw new PriceCheckError('Price check: the independent on-chain quote is unavailable (your RPC); the trade was not sent', { quoted: route.amountOut, bound: 0n, toleranceBps: tol, reason: 'unavailable' })
     }
@@ -189,6 +253,8 @@ export class PriceGuard {
     }
     // no venue of the pair itself: through WHYPE (tokenIn -> WHYPE -> tokenOut), see viaWhype
     if (bound === 0n) bound = await this.viaWhype(route.tokenIn, route.tokenOut, route.amountIn).catch(() => 0n)
+    // nor through WHYPE: through USDC (a stock that trades only against USDC, e.g. EQNVDA <-> WHYPE)
+    if (bound === 0n && this.o.usdc) bound = await this.via(this.o.usdc, route.tokenIn, route.tokenOut, route.amountIn).catch(() => 0n)
     if (bound === 0n) {
       if (this.o.unverified === 'allow') return { bound, toleranceBps: tol }
       throw new PriceCheckError('Price check: no on-chain venue of this pair could be quoted independently; the trade was not sent', { quoted: route.amountOut, bound, toleranceBps: tol, reason: 'unverified' })

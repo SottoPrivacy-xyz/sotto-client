@@ -12,7 +12,7 @@
  * No DOM, no chrome.*: the extension's worker and the site wallet's worker call these with their own clients.
  */
 import { parseAbi, zeroAddress, type Address, type Hex, type PublicClient, type WalletClient, type Chain, type LocalAccount } from 'viem'
-import type { SottoKeys } from '@sotto/client'
+import { waitReceipt, type SottoKeys } from '@sotto/client'
 
 export const nameRegistryAbi = parseAbi([
   'function resolve(string name) view returns ((uint256 notePubkey, bytes32 encryptionKey, address controller))',
@@ -97,11 +97,11 @@ export async function nameStatus(client: Pick<PublicClient, 'readContract'>, reg
 }
 
 type Writer = Pick<WalletClient, 'writeContract'>
-interface TxCtx { client: Pick<PublicClient, 'readContract' | 'waitForTransactionReceipt'>; wallet: Writer; account: LocalAccount | Address; chain: Chain }
+interface TxCtx { client: Pick<PublicClient, 'readContract' | 'waitForTransactionReceipt'> & Partial<Pick<PublicClient, 'getTransactionReceipt'>>; wallet: Writer; account: LocalAccount | Address; chain: Chain }
 
 async function send(ctx: TxCtx, address: Address, abi: typeof nameRegistryAbi | typeof nameRegistryV2Abi, functionName: string, args: unknown[]): Promise<Hex> {
   const h = await ctx.wallet.writeContract({ account: ctx.account, chain: ctx.chain, address, abi, functionName, args } as never)
-  const r = await ctx.client.waitForTransactionReceipt({ hash: h })
+  const r = await waitReceipt(ctx.client, h)
   if (r.status !== 'success') throw new Error(`the transaction reverted: ${h}`)
   return h
 }

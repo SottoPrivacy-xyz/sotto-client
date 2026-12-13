@@ -21,6 +21,12 @@ test('subscription keys: public streams only, canonical; message keys match them
   assert.equal(messageKey({ channel: 'allMids', data: { mids: { BTC: '1' } } }), 'allMids|||')
   assert.equal(messageKey({ channel: 'activeSpotAssetCtx', data: { coin: '@1' } }), 'activeAssetCtx|@1||')
   assert.equal(messageKey({ channel: 'subscriptionResponse', data: {} }), null)
+  // HIP-4 outcome books ('#<encoding>'); balance tokens ('+…') are not streams
+  assert.equal(k({ type: 'l2Book', coin: '#687360' }), 'l2Book|#687360||')
+  assert.equal(k({ type: 'bbo', coin: '#687361' }), 'bbo|#687361||')
+  assert.equal(messageKey({ channel: 'l2Book', data: { coin: '#687360', levels: [] } }), 'l2Book|#687360||')
+  assert.match(k({ type: 'l2Book', coin: '+687360' }), /bad coin/)
+  assert.match(k({ type: 'l2Book', coin: '#x' }), /bad coin/)
 })
 
 function next(ws: WebSocket, pred: (m: any) => boolean = () => true): Promise<any> {

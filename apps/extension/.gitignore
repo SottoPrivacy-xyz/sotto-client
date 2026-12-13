@@ -3,3 +3,4 @@ dist/
 .playwright-browsers/
 .e2e-logs/
 .theme-shots/
+.onchain-shots/

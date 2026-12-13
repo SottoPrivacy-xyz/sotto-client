@@ -125,6 +125,11 @@ export class OpTimeline {
   keep?: (a: { nullifiers: Hex[]; commitments: Hex[]; order?: Hex }) => Promise<() => Promise<void>>
   /** SendOptions.answerMs of this action */
   answerMs?: number
+  /**
+   * checks that must pass before anything is handed to the relayer but need not hold up the proof (the independent
+   * price check of a swap's route runs while the proof is made): awaited right before the relay, a rejection stops it
+   */
+  gate?: Promise<unknown>
   /** beforeRelay / onRelay threw: no further try */
   calledOff?: boolean
   /** it waited for notes in flight elsewhere (once per action) */
@@ -170,4 +175,4 @@ export class OpTimeline {
 }
 
 /** what the ticket desk and the relay core need of an op (optional everywhere) */
-export type OpLike = Pick<OpTimeline, 'mark'> & Partial<Pick<OpTimeline, 'id' | 'hash' | 'retry' | 'quotedOut' | 'earlier' | 'beforeRelay' | 'mayRelay' | 'keep' | 'answerMs' | 'calledOff' | 'waited' | 'receipt'>>
+export type OpLike = Pick<OpTimeline, 'mark'> & Partial<Pick<OpTimeline, 'id' | 'hash' | 'retry' | 'quotedOut' | 'earlier' | 'beforeRelay' | 'mayRelay' | 'keep' | 'answerMs' | 'gate' | 'calledOff' | 'waited' | 'receipt'>>

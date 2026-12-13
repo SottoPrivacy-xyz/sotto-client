@@ -11,7 +11,7 @@ import {
 } from '@sotto/client'
 import { createPublicClient, createWalletClient, defineChain, http, type Address, type Hex, type LocalAccount } from 'viem'
 import type { NetworkConfig } from './networkTypes'
-import { encodeAddress, encodePaymentLink, roundExitAmount, type ExactSwapOptions, type SpendFingerprints, type SwapLimit } from '@sotto/client'
+import { encodeAddress, encodePaymentLink, roundExitAmount, type ExactSwapOptions, type SpendFingerprints, type SwapLimit, type UpkeepOptions, type UpkeepResult } from '@sotto/client'
 import { wireMark, wireTiming, type ActOptions, type ActionMark, type ActionTiming, type TradePath } from './speed'
 
 export interface PrivateBalance {
@@ -86,6 +86,8 @@ export interface PrivateWallet {
   tickets(): Promise<{ kind: 'buy' | 'sell'; tokenIn: Address; amount: bigint; sellFractionBps?: number; health: string; coolingUntil?: number }[]>
   /** background: keep the ticket stock (one proof per call) */
   provisionTickets(): Promise<string[]>
+  /** background: keep the balance trade-ready (at most one bounded merge per call, SDK keepTradeReady) */
+  keepTradeReady(o?: UpkeepOptions): Promise<UpkeepResult>
   /** any token -> any token, from the private balance back into it (WHYPE buys of a standard size use tickets) */
   /**
    * `minOutPer`: a floor of the output (amountIn * out / per), e.g. an order's limit; the proof never accepts less.
@@ -104,6 +106,8 @@ export interface PrivateWallet {
 
   /** relayer keep-alive + ticket store + tree counters; every ~2 s while a trade / send screen is open */
   warm(): Promise<void>
+  /** pairs on screen: read their independent price check in the background (SDK watchPrices) */
+  watchPrices(pairs: readonly (readonly [Address, Address])[]): void
   /** keep fresh quotes (and pre-built calldata) for every quick-buy size and ready sell ticket of `token` */
   watchToken(token: Address): void
   unwatchToken(token: Address): void
@@ -515,6 +519,10 @@ export class VaultWalletAdapter implements PrivateWallet {
     return this.w.provisionTickets()
   }
 
+  keepTradeReady(o?: UpkeepOptions) {
+    return this.w.keepTradeReady(o)
+  }
+
   async swap(tokenIn: Address, tokenOut: Address, amountIn: bigint, o: { slippageBps?: number; limit?: SwapLimit; minOutPer?: { out: bigint; per: bigint }; noPreempt?: boolean } & ExactSwapOptions & ActOptions & RelayOptions = {}) {
     const slip = { ...relayOf(o), ...(o.slippageBps !== undefined ? { slippageBps: o.slippageBps } : {}), ...(o.noPreempt ? { noPreempt: true } : {}) }
     const { limit } = o
@@ -577,6 +585,10 @@ export class VaultWalletAdapter implements PrivateWallet {
       out.push(id)
     }
     return out
+  }
+
+  watchPrices(pairs: readonly (readonly [Address, Address])[]) {
+    this.w.watchPrices(pairs)
   }
 
   watchToken(token: Address) {

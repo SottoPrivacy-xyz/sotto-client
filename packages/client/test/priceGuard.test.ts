@@ -84,7 +84,7 @@ test('review-3 regression (M-3): sells use the outputs of the WHYPE ladder (not 
   await guard({ quote: async () => new Map(), unverified: 'allow' }).check(route(E18, cp(E18)), 300)
 })
 
-test('review-3 regression (M-3): wallet with a keeper quote client refuses an understated swap; nothing is proved or sent', async () => {
+test('review-3 regression (M-3): wallet with a keeper quote client refuses an understated swap; nothing is sent', async () => {
   // the keeper (quoteClient) understates the test launchpad's output 10x; the user's own RPC (publicClient) is honest
   const truth = (a: bigint) => cp(a)
   const keeper = {
@@ -109,8 +109,11 @@ test('review-3 regression (M-3): wallet with a keeper quote client refuses an un
   ;(m.client as any).call = async () => Promise.reject(new Error('no'))
   assert.ok(m.w.priceGuard, 'on by default when quotes come through the keeper')
   await assert.rejects(m.w.swap(WHYPE, MEME, E18), isPriceCheckError)
-  assert.equal(m.env.proofs, 0, 'nothing proved')
+  // since 2026-12-11 the check may run beside the proof (a cold ladder read takes 7-9 s): the relay waits for it, so a
+  // proof can exist but is never handed over; its notes are free again
+  assert.ok(m.env.proofs <= 1, 'at most the one proof made beside the check')
   assert.equal(m.env.submitted.length, 0, 'nothing sent')
+  assert.equal((m.w as any).pending.size, 0, 'no note left held')
   assert.ok(ownReads.length > 0 && !ownReads.includes(E18) && !ownReads.includes((E18 * 997n) / 1000n), 'own RPC read only ladder amounts')
   // without a separate quote client the guard is off (quotes already come from the user's RPC)
   assert.equal(mockVault().w.priceGuard, undefined)

@@ -15,7 +15,7 @@ import { isAddress } from 'viem'
 import { h, call, errBox, setErr, action, type Child } from './dom'
 import { icon, tokenAvatar, usd, pct, dir, amount, price, pageHead, segmented, overlay, shortAddr, tag } from './ui'
 import { stageBox, PRIVATE_STEPS } from './stage'
-import { humanText } from './humanize'
+import { NO_FEE_FUNDS_TEXT, humanText } from './humanize'
 import { preparedSlot, submitOr, timed, validAmount, untilIncluded } from './speed'
 import { orderCreatePage } from './orders'
 import { withdrawWarnings } from '@sotto/wallet-core/privacyHints'
@@ -78,7 +78,7 @@ export function swapPage(ctx: Ctx, preset?: { dest?: Dest; to?: Tok }) {
      */
     let bridgeQuote: { id: string; to: string; amount: string; token: string; recipient: string; feeVisible?: boolean } | null = null
     /** the Elysium quote on screen: the swap keeps to its `limit` (what leaves, the fee, "at least") */
-    let shown: { key: string; limit: unknown; at: number } | null = null
+    let shown: { key: string; limit: unknown; at: number; noFee?: boolean } | null = null
     let quoteSeq = 0
     /** a quote for the form as it is now is on its way (also while the edit settles) */
     let quoting = false
@@ -143,6 +143,8 @@ export function swapPage(ctx: Ctx, preset?: { dest?: Dest; to?: Tok }) {
       if (shown && Date.now() - shown.at > REQUOTE_MS && !go.disabled) void requote()
       const token = to?.address && isAddress(to.address) ? to.address : undefined
       void call('warm', token ? { token } : {}).catch(() => void call('warmTickets').catch(() => {}))
+      // both tokens chosen: the pair's price check is read in the background, before the amount is typed
+      if (from?.token && to) void call('pricesShown', { pair: [from.token, outAddr()] }).catch(() => {})
     }, 1_500)
 
     const tokenBtn = (b: HTMLElement, t: { symbol: string } | null, placeholder: string) =>
@@ -196,11 +198,12 @@ export function swapPage(ctx: Ctx, preset?: { dest?: Dest; to?: Tok }) {
     const showSwap = (key: string, q: any) => {
       const dec = to?.decimals ?? 18
       const ok = BigInt(q.amountOut) > 0n
-      shown = ok && q.limit ? { key, limit: q.limit, at: Date.now() } : null
+      shown = ok && q.limit ? { key, limit: q.limit, at: Date.now(), noFee: !!q.noFeeFunds } : null
       // private HYPE is held as WHYPE: WHYPE -> HYPE inside the vault is the same token, not a swap (mainnet 2026-12-10)
       const sameHype = !ok && fromAcct === 'private' && ['HYPE', 'WHYPE'].includes(from?.symbol ?? '') && (to?.address === 'native' || ['HYPE', 'WHYPE'].includes(to?.symbol ?? ''))
       toAmt.textContent = ok ? amount(BigInt(q.amountOut), dec) : sameHype ? 'Same token' : 'No route'
-      plan.replaceChildren(...(shown && from ? [stepList(costRows(q, from))] : []))
+      plan.replaceChildren(...(shown && from ? [stepList(costRows(q, from))] : []),
+        ...(shown?.noFee ? [h('div', { class: 'warnline', 'data-testid': 'swap-no-fee-funds' }, icon('alert', 16), h('span', null, NO_FEE_FUNDS_TEXT))] : []))
       toSub.textContent = ok
         ? `${q.minOut ? `at least ${amount(BigInt(q.minOut), dec)} · ` : ''}via ${q.route} · 0.3% fee included`
         : sameHype ? 'Private HYPE is kept as WHYPE. To get plain HYPE, use Send to a public address: it is unwrapped on the way.' : ''
@@ -331,6 +334,7 @@ export function swapPage(ctx: Ctx, preset?: { dest?: Dest; to?: Tok }) {
           if (!loading) void quote()
           throw new Error(`${loading ? 'The price is still loading' : 'There was no price for this swap, so the wallet asks again'}. Check the amounts when they appear, then click again.`)
         }
+        if (shown?.noFee) throw new Error(NO_FEE_FUNDS_TEXT)
         const id = prep.take(key)
         const t0 = performance.now()
         const r = await timed('swap', stage, id ? 'Sending the prepared proof…' : 'Preparing the private proof…',

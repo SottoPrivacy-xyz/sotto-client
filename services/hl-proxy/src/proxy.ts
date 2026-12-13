@@ -62,7 +62,8 @@ export const EXCHANGE_ACTIONS = [
 const ADDR = /^0x[0-9a-fA-F]{40}$/
 const HEX_SIG = /^0x[0-9a-fA-F]{1,64}$/
 const CLOID = /^0x[0-9a-fA-F]{32}$/
-const COIN = /^[A-Za-z0-9:/@._-]{1,40}$/
+// '#<n>': a HIP-4 outcome side's book (l2Book, candleSnapshot, WebSocket); docs: asset ids, outcomes
+const COIN = /^(?:[A-Za-z0-9:/@._-]{1,40}|#\d{1,12})$/
 const DEX = /^[a-z0-9]{0,16}$/
 const USDC_TOKEN = /^USDC:0x[0-9a-fA-F]{32}$/
 type Check = (v: unknown) => boolean
@@ -73,6 +74,7 @@ const F: Record<string, Check> = {
   dex: (v) => typeof v === 'string' && DEX.test(v),
   coin: (v) => typeof v === 'string' && COIN.test(v),
   startTime: isInt,
+  outcome: isInt,
   endTime: (v) => v === null || isInt(v),
   oid: (v) => isInt(v) || (typeof v === 'string' && CLOID.test(v)),
   aggregateByTime: (v) => typeof v === 'boolean',
@@ -99,6 +101,11 @@ export const INFO_TYPES: Record<string, InfoSpec> = {
   l2Book: [['coin'], ['nSigFigs', 'mantissa'], 2, 'fast'],
   predictedFundings: [[], [], 20, 'fast'],
   exchangeStatus: [[], [], 2, 'fast'],
+  // HIP-4 outcome markets (docs: info endpoint / spot, "outcome metadata", "settled outcome"); weights are not
+  // published for them: 20 like the other metadata reads
+  outcomeMeta: [[], [], 20, 'meta'],
+  outcomeTemplates: [[], [], 20, 'meta'],
+  settledOutcome: [['outcome'], [], 20, 'meta'],
   candleSnapshot: [['req'], [], 20],
   fundingHistory: [['coin', 'startTime'], ['endTime'], 20],
   // user data (never cached)

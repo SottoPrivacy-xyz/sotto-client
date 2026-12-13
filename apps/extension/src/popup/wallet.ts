@@ -3,10 +3,11 @@
  *
  *   top bar      wallet / account switcher, public + private address (copy), menu (☰)
  *   Home         total balance (USD, 24 h change), Send / Swap / Receive / Make private, the coin list
+ *   Onchain      new launches, graduating and graduated tokens; one-tap private buys and sells (onchain.ts)
  *   Perps        Long / Short on Hyperliquid from a one-time account funded from the private balance
  *   Orders       limit / TP-SL / DCA / TWAP / snipe / withdraw-in-waves orders run by this device (orders.ts)
  *   Activity     what this wallet did, newest first
- *   bottom bar   Home · Perps · Orders · Activity
+ *   bottom bar   Home · Onchain · Perps · Orders · Activity
  *
  * Everything else (networks, services, auto-lock, recovery phrase, connected sites, about) is in Settings (menu).
  * Sub-pages (Send, Swap, Receive, Make private, Settings) replace the screen and hide the bottom bar.
@@ -23,12 +24,13 @@ import { settingsPage, walletAddPage } from './settings'
 import { sendPage, receivePage, shieldPage } from './flows'
 import { cancelAllPrepared } from './speed'
 import { rewardsHome } from './rewards'
+import { onchainHome } from './onchain'
 import { unwrapBanner } from './unwrap'
 
 /** the rewards tab (build.ts `--rewards`, default off: then it is not in the bundle) */
 declare const __REWARDS__: boolean
 
-export type Tab = 'home' | 'perps' | 'orders' | 'activity' | 'rewards'
+export type Tab = 'home' | 'onchain' | 'perps' | 'orders' | 'activity' | 'rewards'
 export interface Ctx {
   s: any
   app: HTMLElement
@@ -93,12 +95,13 @@ export function renderWallet(app: HTMLElement, s: any, refresh: () => void, init
     app.replaceChildren(topBar(ctx), body, bottomBar(ctx))
     if (current === 'home' && notice) body.append(doneNotice(ctx, notice))
     if (current === 'home') home(ctx, body)
+    if (current === 'onchain') onchainHome(ctx, body)
     if (current === 'perps') perpsHome(ctx, body)
     if (current === 'orders') void ordersHome(ctx, body)
     if (current === 'activity') activity(ctx, body)
     if (__REWARDS__ && current === 'rewards') void rewardsHome(ctx, body)
   }
-  if (initial === 'home' || initial === 'perps' || initial === 'orders' || initial === 'activity') current = initial
+  if (initial === 'home' || initial === 'onchain' || initial === 'perps' || initial === 'orders' || initial === 'activity') current = initial
   draw()
   if (initial === 'swap') swapPage(ctx)
   if (initial === 'settings') settingsPage(ctx)
@@ -204,7 +207,7 @@ export async function openSidePanel() {
 function bottomBar(ctx: Ctx) {
   const item = (t: Tab, label: string, ic: string) =>
     h('button', { class: t === current ? 'on' : '', 'data-testid': `tab-${t}`, 'aria-current': t === current ? 'page' : null, onclick: () => ctx.tab(t) }, icon(ic, 24, t === current ? 'fill' : 'regular'), h('span', null, label))
-  return h('nav', { class: 'bottombar' }, item('home', 'Home', 'home'), item('perps', 'Perps', 'perps'), item('orders', 'Orders', 'clock'), item('activity', 'Activity', 'activity'),
+  return h('nav', { class: 'bottombar' }, item('home', 'Home', 'home'), item('onchain', 'Onchain', 'lightning'), item('perps', 'Perps', 'perps'), item('orders', 'Orders', 'clock'), item('activity', 'Activity', 'activity'),
     __REWARDS__ ? item('rewards', 'Rewards', 'shieldCheck') : null)
 }
 
@@ -317,7 +320,7 @@ const ago = (t: number) => {
 
 const KIND_ICON: Record<string, string> = {
   send: 'send', receive: 'receive', swap: 'swap', shield: 'shield', unshield: 'receive', perpsFund: 'perps', perpsReturn: 'perps',
-  perpsOrder: 'perps', bridge: 'bridge', hlSpot: 'swap', publicSend: 'send', order: 'clock',
+  perpsOrder: 'perps', bridge: 'bridge', hlSpot: 'swap', publicSend: 'send', order: 'clock', upkeep: 'refresh',
 }
 
 async function activity(ctx: Ctx, body: HTMLElement) {

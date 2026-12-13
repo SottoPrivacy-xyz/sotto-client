@@ -39,6 +39,8 @@ export interface PrivateState {
   // per chain overrides (indexer / relayer of the vault; Hyperliquid proxy + bridge keeper of perps)
   services: Record<number, { indexerUrl?: string; relayerUrl?: string; hlProxyUrl?: string; keeperUrl?: string }>
   prover: ProverMode
+  /** the prover was picked in Settings; without it the extension uses its default (offscreen with fallback, 1.0.20) */
+  proverChosen?: boolean
   /** this wallet's name when the extension holds several (walletSet.ts) */
   walletName?: string
   /** Sotto Connect grants of the official site(s): "show my private balance" per origin (connect.ts) */

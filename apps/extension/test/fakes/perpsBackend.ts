@@ -18,6 +18,8 @@ import {
 import { createHlProxy } from '../../../../services/hl-proxy/src/proxy'
 
 export const M = JSON.parse(readFileSync(new URL('../../../../packages/client/test/fixtures-hl-markets.json', import.meta.url), 'utf8'))
+/** HIP-4 outcome markets: a trimmed real mainnet capture (outcomeMeta, outcomeTemplates, allMids, contexts, settledOutcome) */
+export const O = JSON.parse(readFileSync(new URL('../../../../packages/client/test/fixtures-hl-outcomes.json', import.meta.url), 'utf8'))
 const ZERO = '0x0000000000000000000000000000000000000000' as Address
 const lc = (a: string) => a.toLowerCase()
 export const FAKE_BRIDGE = '0x00000000000000000000000000000000000Bd9e5' as Address
@@ -29,7 +31,7 @@ export const FAKE_BUILDER = '0x00000000000000000000000000000000000b1d00' as Addr
 interface Pos { szi: number; entryPx: number; leverage: number; cross: boolean }
 interface Dex { usdc: number; positions: Map<string, Pos> }
 interface Order { coin: string; oid: number; side: 'B' | 'A'; limitPx: string; sz: string; reduceOnly: boolean; isTrigger: boolean; triggerPx: string; timestamp: number }
-export interface Acct { perp: Record<string, Dex>; spot: Map<string, number>; orders: Order[]; abstraction: string; builderFee: number; ledger: any[]; fills: any[]; leverage: Map<string, { leverage: number; cross: boolean }> }
+export interface Acct { perp: Record<string, Dex>; spot: Map<string, number>; entryNtl?: Map<string, number>; orders: Order[]; abstraction: string; builderFee: number; ledger: any[]; fills: any[]; leverage: Map<string, { leverage: number; cross: boolean }> }
 
 export class FakeHyperliquid {
   accounts = new Map<string, Acct>()
@@ -57,6 +59,15 @@ export class FakeHyperliquid {
       this.assets.set(10000 + u.index, { coin: u.name, dex: '', kind: 'spot', base: tokens.get(u.tokens[0]).name, szDecimals: tokens.get(u.tokens[0]).szDecimals, maxLeverage: 1 })
       const c = M.spot[1].find((x: any) => x.coin === u.name)
       if (c) this.mids[''][u.name] = String(c.midPx ?? c.markPx)
+    }
+    // outcome sides trade as spot: coin '#<10*outcome+side>', balance token '+<enc>', asset 100_000_000 + enc, whole shares
+    for (const o of O.outcomeMeta.outcomes) {
+      for (const side of [0, 1]) {
+        const enc = 10 * o.outcome + side
+        this.assets.set(100_000_000 + enc, { coin: `#${enc}`, dex: '', kind: 'spot', base: `+${enc}`, szDecimals: 0, maxLeverage: 1 })
+        const m = O.allMids[`#${enc}`]
+        if (m) this.mids[''][`#${enc}`] = m
+      }
     }
   }
 
@@ -124,7 +135,10 @@ export class FakeHyperliquid {
   private honest = (b: any): unknown => {
     switch (b.type) {
       case 'perpDexs': return M.perpDexs
-      case 'spotMetaAndAssetCtxs': return [M.spot[0], M.spot[1].map((c: any) => this.atMid(c, c.coin, ''))]
+      case 'spotMetaAndAssetCtxs': return [M.spot[0], [...M.spot[1], ...O.outcomeCtxs].map((c: any) => this.atMid(c, c.coin, ''))]
+      case 'outcomeMeta': return O.outcomeMeta
+      case 'outcomeTemplates': return O.outcomeTemplates
+      case 'settledOutcome': return O.settledOutcome[String(b.outcome)] ?? null
       case 'metaAndAssetCtxs': {
         const [meta, ctxs] = b.dex ? M[b.dex] ?? [{ universe: [], collateralToken: 0 }, []] : M.main
         return [meta, ctxs.map((c: any, i: number) => this.atMid(c, meta.universe[i]?.name, b.dex ?? '', true))]
@@ -143,7 +157,7 @@ export class FakeHyperliquid {
       }
       case 'spotClearinghouseState': {
         const x = this.acct(b.user)
-        return { balances: [...x.spot].map(([coin, total]) => ({ coin, token: coin === 'USDC' ? 0 : 150, total: String(total), hold: String(this.spotHold(x, coin)), entryNtl: '0' })) }
+        return { balances: [...x.spot].map(([coin, total]) => ({ coin, token: coin === 'USDC' ? 0 : 150, total: String(total), hold: String(this.spotHold(x, coin)), entryNtl: String(x.entryNtl?.get(coin) ?? 0) })) }
       }
       case 'frontendOpenOrders': return this.acct(b.user).orders.filter((o) => this.dexOf(o.coin) === (b.dex ?? '')).map((o) => ({ ...o, origSz: o.sz, orderType: o.isTrigger ? 'Stop Market' : 'Limit', tif: o.isTrigger ? null : 'Gtc', triggerCondition: o.isTrigger ? 'Price above' : 'N/A', isPositionTpsl: false }))
       case 'userFills': case 'userFillsByTime': return [...this.acct(b.user).fills].reverse()
@@ -235,7 +249,10 @@ export class FakeHyperliquid {
       const usdc = x.spot.get('USDC') ?? 0
       if (o.b && usdc < notional + builderFee) return { error: 'Insufficient spot balance' }
       if (!o.b && (x.spot.get(base) ?? 0) - this.spotHold(x, base) < sz - 1e-12) return { error: 'Insufficient spot balance' }
-      x.spot.set(base, (x.spot.get(base) ?? 0) + (o.b ? sz : -sz))
+      const held = x.spot.get(base) ?? 0
+      x.entryNtl ??= new Map()
+      x.entryNtl.set(base, o.b ? (x.entryNtl.get(base) ?? 0) + notional : (x.entryNtl.get(base) ?? 0) * (held ? (held - sz) / held : 0))
+      x.spot.set(base, held + (o.b ? sz : -sz))
       if (Math.abs(x.spot.get(base)!) < 1e-12) x.spot.delete(base)
       x.spot.set('USDC', usdc + (o.b ? -notional : notional) - builderFee)
     } else {

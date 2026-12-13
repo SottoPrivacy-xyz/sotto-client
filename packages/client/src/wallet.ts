@@ -30,6 +30,7 @@ import { PRODUCT_NAME } from './domains'
 import { LEGACY_POOL_GAS } from './relayFees'
 import { FeeGuard, RelayGuardError, trustedRelayer, isRelayGuardError, type FeeCapOptions } from './relayGuard'
 import { assertRouteRecipient, deploymentRouters } from './routeCheck'
+import { waitReceipt } from './receipt'
 
 // ------------------------------------------------------------------ keys from a wallet signature
 
@@ -252,7 +253,7 @@ export class SottoWallet {
       account, chain: wallet.chain, address: this.dep.registry, abi: registryAbi, functionName: 'register',
       args: [n, this.keys.notePubkey, bytesToHex32(this.keys.encryptionPubkey)],
     })
-    const r = await this.client.waitForTransactionReceipt({ hash: h })
+    const r = await waitReceipt(this.client, h)
     if (r.status !== 'success') throw new Error(`register reverted (name taken or invalid?): ${h}`)
     return h
   }
@@ -282,20 +283,20 @@ export class SottoWallet {
     if (bal < need) {
       if (getAddress(token) !== getAddress(this.dep.WHYPE)) throw new Error('not enough tokens')
       const h = await wallet.writeContract({ account, chain, address: token, abi: whypeAbi, functionName: 'deposit', value: need - bal })
-      await this.client.waitForTransactionReceipt({ hash: h })
+      await waitReceipt(this.client, h)
     }
     const allowance = (await this.client.readContract({ address: token, abi: erc20Abi, functionName: 'allowance', args: [account.address, pool] })) as bigint
     if (allowance < need) {
       const h = await wallet.writeContract({ account, chain, address: token, abi: erc20Abi, functionName: 'approve', args: [pool, need] })
       this.emit({ stage: 'approving', token, hash: h })
-      await this.client.waitForTransactionReceipt({ hash: h })
+      await waitReceipt(this.client, h)
     }
     const note = new Note({ owner: this.keys, keyIndex: Number(randomField(4) % 0xfffffff0n), amount })
     const h = await wallet.writeContract({
       account, chain, address: pool, abi: poolAbi, functionName: 'shield', args: [amount, note.pubkey, note.blinding, note.encrypt()],
     })
     this.emit({ stage: 'depositing', token, hash: h })
-    const r = await this.client.waitForTransactionReceipt({ hash: h })
+    const r = await waitReceipt(this.client, h)
     if (r.status !== 'success') throw new Error(`deposit reverted: ${h}`)
     return h
   }

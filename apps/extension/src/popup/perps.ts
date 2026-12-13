@@ -3,7 +3,7 @@
  * terminal (popup.html#perps: markets, order ticket, positions / orders / fills). Everything is rendered with h()
  * (textContent only); keys never reach this page, the background signs.
  */
-import { logoDataUri } from '../brand'
+import { BRAND, logoDataUri } from '../brand'
 import { h, call, short, field, hint, errBox, errorBlock, setErr, action } from './dom'
 import { humanText } from './humanize'
 import { stageBox, PRIVATE_STEPS } from './stage'
@@ -306,6 +306,43 @@ function restorePanel(refresh: () => void) {
   return h('div', null, h('p', { class: 'muted' }, 'On a new device: find the session accounts you used before (they come from your seed phrase) and add them back. A search shows the Sotto proxy for Hyperliquid all of them together.'), b, out, box)
 }
 
+// ------------------------------------------------------------------ predictions (HIP-4 outcome markets)
+
+const PREDICT_URL = `${BRAND.links.find((l) => l.id === 'website')?.url ?? 'https://sottoprivacy.xyz'}/app/predict`
+const cents = (px: number | null) => (px === null || !Number.isFinite(px) ? '—' : `${(px * 100).toFixed(1).replace(/\.0$/, '')}¢`)
+
+/**
+ * The active account's prediction shares (they are spot tokens of the same one-time account, so funding, the $5,000
+ * cap and "Everything" are the perps ones). Orders are placed on the Predict page of the site, which asks this wallet
+ * to sign each one (Sotto Connect, capability 'hlOutcomes'); "Return everything" sells the shares at market first.
+ */
+let lastOutcomes: any[] | null = null
+
+export function predictionsCard(active: boolean) {
+  const list = h('div', { 'data-testid': 'predictions-list' }, h('p', { class: 'muted loading' }, 'Loading predictions…'))
+  const card = h('div', { class: 'card', 'data-testid': 'predictions' },
+    h('div', { class: 'row between' }, h('span', { class: 'muted' }, 'Predictions'), h('span', { class: 'pill' }, 'Hyperliquid HIP-4')),
+    list,
+    h('button', { class: 'full', 'data-testid': 'open-predict', onclick: () => void chrome.tabs.create({ url: PREDICT_URL }) }, 'Open prediction markets'),
+    hint('Pick a market on the Predict page; this wallet checks and signs every order. Shares that win pay 1 USDC each, automatically.'))
+  if (!active) {
+    list.replaceChildren(h('p', { class: 'muted' }, 'No active session. Fund an account below, then buy outcome shares on the Predict page.'))
+    return card
+  }
+  const show = (ps: any[]) => {
+    if (!ps.length) return void list.replaceChildren(h('p', { class: 'muted', 'data-testid': 'predictions-empty' }, 'No prediction shares on this account.'))
+    list.replaceChildren(...ps.map((p) => h('div', { class: 'kv', 'data-testid': 'prediction-row' },
+      h('div', null, h('span', null, p.title ?? `Market ${p.outcome} (settled or delisted)`), h('b', null, p.sideName ?? `Side ${p.side}`)),
+      h('div', null, h('span', null, `${p.shares.toLocaleString('en-US')} shares · paid ${p.avgPx === null ? '—' : cents(p.avgPx)}`), h('b', null, `${usd(p.value)} now`)),
+      h('div', null, h('span', null, p.payout === 'scalar' ? 'Pays at most' : 'If it wins'), h('b', null, usd(p.payoutIfWin))))))
+  }
+  // the tab redraws every 15 s: the last list stays on screen while the new one loads
+  if (lastOutcomes) show(lastOutcomes)
+  void call('perpsOutcomes').then((ps: any[]) => show((lastOutcomes = ps)),
+    (e) => { if (!lastOutcomes) list.replaceChildren(h('p', { class: 'muted' }, `Predictions not available right now: ${humanText(e)}`)) })
+  return card
+}
+
 // ------------------------------------------------------------------ popup tab
 
 let popupTimer: ReturnType<typeof setInterval> | undefined
@@ -339,6 +376,7 @@ export function perpsTab(body: HTMLElement, _s: any) {
       accountCard(st),
       h('button', { class: 'primary full', 'data-testid': 'open-terminal', onclick: () => void chrome.tabs.create({ url: chrome.runtime.getURL('popup.html#perps') }) }, 'Open trading terminal'),
       st.summary ? h('div', { class: 'card' }, h('div', { class: 'muted' }, 'Positions'), positionsTable(st.summary, draw, true)) : null,
+      predictionsCard(!!st.active),
       fund, ret,
       h('div', { class: 'card' }, h('div', { class: 'muted' }, 'Transfers'), transfersList(st, draw)),
       restore,
@@ -605,6 +643,7 @@ export function renderPerpsPage(app: HTMLElement, wallet: any) {
     }
     side.replaceChildren(
       accountCard(st),
+      predictionsCard(!!st.active),
       h('details', { class: 'card', open: !st.active }, h('summary', { 'data-testid': 'open-fund' }, 'Fund from private balance'), fundPanel(st, () => void refreshAccount())),
       h('details', { class: 'card' }, h('summary', { 'data-testid': 'open-return' }, 'Return / end session'), returnPanel(st, () => void refreshAccount())),
       h('details', { class: 'card' }, h('summary', null, 'Restore accounts'), restorePanel(() => void refreshAccount())))

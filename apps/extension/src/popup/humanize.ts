@@ -12,6 +12,13 @@ export interface HumanError {
   detail?: string
 }
 
+/**
+ * Nothing private can pay the relayer fee: a token the relayer cannot price (a stock, a meme) and no private WHYPE note at
+ * all. Said with the quote (before the click) and for the error. A WHYPE note held by a quick-buy ticket is not this case:
+ * it pays a user's action.
+ */
+export const NO_FEE_FUNDS_TEXT = 'This token cannot pay the network fee, and this wallet has no private HYPE for it. Make a little HYPE private (Make private), then try again.'
+
 /** [pattern, sentence, plain]: `plain` rules answer a simple input / wallet message, so no "Details" is kept */
 type Rule = [RegExp, string | ((m: RegExpMatchArray) => string), boolean?]
 
@@ -69,7 +76,8 @@ const RULES: Rule[] = [
   [/temporarily refused after a failed attempt; retry after ([^ (]+)/i,
     (m) => `An earlier attempt with these funds failed, so they rest until ${m[1]}. Try again after that.`],
   [/RELAYER_FEE_TOO_HIGH/, 'The relay fee is unusually high right now, so the wallet stopped. Nothing was sent; try again later.'],
-  [/RELAYER_FEE_UNPRICEABLE|relayer cannot price this token/i, 'The network fee is paid in private HYPE (or USDC), not in this token, and this wallet has no private HYPE for it. Make a little HYPE private, then try again.'],
+  // only when there is no private WHYPE at all: one held by a quick-buy ticket pays a user's action (mainnet fork 2026-12-11)
+  [/RELAYER_FEE_UNPRICEABLE|relayer cannot price this token|cannot bound a relayer fee/i, NO_FEE_FUNDS_TEXT],
   [/RELAYER_NOT_TRUSTED/, 'The relay service is not the expected one, so the wallet stopped. Check the relayer URL in Settings.'],
   [/relayer tx timeout/i, 'The relay did not confirm in time. It may still go through: check your balance or Activity before you try again.'],
   [/^relayer (4\d\d)/i, 'The relay service refused this transaction. Nothing was sent. Sync and try again.'],

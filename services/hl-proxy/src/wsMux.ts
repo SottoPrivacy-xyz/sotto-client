@@ -28,7 +28,8 @@ export interface WsMuxConfig {
 }
 
 export const PUBLIC_WS_TYPES = ['l2Book', 'trades', 'bbo', 'candle', 'allMids', 'activeAssetCtx'] as const
-const COIN = /^[A-Za-z0-9:/@._-]{1,40}$/
+// '#<n>': a HIP-4 outcome side's book
+const COIN = /^(?:[A-Za-z0-9:/@._-]{1,40}|#\d{1,12})$/
 const INTERVAL = /^[0-9]{1,2}[mhdwM]$/
 const DEX = /^[a-z0-9]{0,16}$/
 

@@ -36,6 +36,8 @@ import {
   hyperCoreInfo, isHlBusy, schedulePerpsReturn, randomDelaySec, perpsAccount, perpsTransferKeys, parseOut, parseIn, HYPERCORE,
   type SottoKeys, type KVStore, type HlMarkets, type HlMarket, type HlAccountBookState, type HlAccountRecord, type HlAccountSummary, type PerpsEnds,
   type PerpsFundingPlan, type PerpsReturnPlan, type CheckedFundingQuote, type PerpsFundingConfig, type Tif,
+  loadOutcomeCatalog, planOutcomeOrder, placeOutcomeOrder, cancelOutcomeOrder, freeOutcomeShares, outcomeLabel, outcomePositions,
+  type OutcomeCatalog, type OutcomeOrderPlan, type OutcomePosition,
 } from '@sotto/client'
 import { checkSpotOrder, spotView, type HlSpotView } from './hlSpot'
 
@@ -246,6 +248,8 @@ const RETRY_MAX_MS = 60 * MIN
 const RETRY_OPEN_MS = 60 * MIN
 /** after a failed market load, the next attempt waits this long (the last good list is used meanwhile) */
 const MARKETS_RETRY_MS = 15_000
+/** the outcome market list (outcomeMeta + outcomeTemplates, weight 40 at hl-proxy): new markets appear daily */
+const OUTCOMES_TTL_MS = 60_000
 /** a request to the keeper or to Hyperliquid without an answer is given up: it must not hold a transfer up for ever */
 const REQUEST_MS = 60_000
 /**
@@ -327,6 +331,23 @@ export interface OrderRequest {
   sl?: string
   slippage?: number
 }
+
+/** a HIP-4 outcome order (Sotto Connect sotto_perpsOrder on a `#…` coin; hlOutcomes.ts in the SDK) */
+export interface OutcomeOrderRequest {
+  /** '#<encoding>': the side bought or sold */
+  coin: string
+  side: 'buy' | 'sell'
+  type: 'market' | 'limit'
+  /** whole shares */
+  shares: number
+  /** limit orders: USDC per share, 0..1 */
+  price?: string
+}
+
+const outcomeInput = (r: OutcomeOrderRequest) => ({
+  coin: r.coin, side: r.side, shares: r.shares, type: r.type,
+  ...(r.type === 'limit' ? { price: positiveNumber(r.price, 'limit price') } : {}),
+})
 
 /** what the order confirmation shows; `confirmOrder(id)` signs exactly this (market, size, reference price) */
 export interface OrderPreview {
@@ -428,6 +449,9 @@ export class PerpsService {
   private slowGen = 0
   /** the last fills read, by index (returned when a read fails) */
   private lastFills = new Map<number, PerpsFill[]>()
+  /** HIP-4 outcome markets (outcomes.ts in this file's terms: outcomeCatalog), read at most every OUTCOMES_TTL_MS */
+  private outcomeCache?: { at: number; cat: OutcomeCatalog }
+  private outcomeLoad?: Promise<OutcomeCatalog>
 
   constructor(private readonly d: PerpsDeps) {
     const std = new Set(PERPS_FUNDING_DEFAULTS.nominals.map(String))
@@ -863,6 +887,101 @@ export class PerpsService {
     return this.order(checkSpotOrder(r, m, { freeBase, px }), t.address)
   }
 
+  // ---------------------------------------------------------------- HIP-4 outcomes (same one-time account, docs/PREDICT-HIP4.md)
+
+  /**
+   * The live outcome markets (`outcomeMeta` + `outcomeTemplates`), at most every OUTCOMES_TTL_MS, one load at a time.
+   * After a failed load the last good list is used. Titles come from Hyperliquid's data through our proxy.
+   */
+  async outcomeCatalog(force = false): Promise<OutcomeCatalog> {
+    if (!force && this.outcomeCache && this.now() - this.outcomeCache.at < OUTCOMES_TTL_MS) return this.outcomeCache.cat
+    if (this.outcomeLoad) return this.outcomeLoad
+    const load = (async () => {
+      try {
+        const cat = await loadOutcomeCatalog(this.client)
+        this.outcomeCache = { at: this.now(), cat }
+        return cat
+      } catch (e) {
+        if (this.outcomeCache && !force) return this.outcomeCache.cat
+        throw e
+      } finally {
+        this.outcomeLoad = undefined
+      }
+    })()
+    this.outcomeLoad = load
+    return load
+  }
+
+  /** 'BTC at or above 47,468 on Dec 13, 2026 06:00 UTC? · Yes' for a `#…` coin, from the wallet's own catalog */
+  async outcomeName(coin: string): Promise<string | undefined> {
+    return outcomeLabel(await this.outcomeCatalog(), coin) ?? undefined
+  }
+
+  /**
+   * Check an outcome order without signing anything (what the approval shows): a live USDC market of the catalog,
+   * whole shares, the price (market: the mid checked against the mark; limit: on the grid), the $10 minimum for buys,
+   * the free shares for sells. Uses the active account's balances for sells.
+   */
+  async outcomePreview(r: OutcomeOrderRequest, account?: string): Promise<OutcomeOrderPlan> {
+    const { t } = await this.activeTrader(account)
+    const cat = await this.outcomeCatalog()
+    const freeShares = r.side === 'sell' ? await freeOutcomeShares(t, r.coin) : undefined
+    return planOutcomeOrder(this.client, cat, outcomeInput(r), { freeShares, minOrderUsd: t.minOrderUsd, slippage: t.slippage })
+  }
+
+  /**
+   * Buy or sell shares of one outcome side from the active account, under the account's trading lease. A buy first
+   * moves the USDC it needs at its limit price from the perps balance to the spot balance (standard account mode),
+   * then counts towards the account's notional cap like a spot buy. Signed by the account; builder code attached.
+   */
+  async outcomeOrder(r: OutcomeOrderRequest, account?: string, approved?: { price: string }): Promise<{ entry: any; coin: string; name: string; plan: OutcomeOrderPlan }> {
+    return this.acting('placed', async () => {
+      const { t, index } = await this.activeTrader(account)
+      const cat = await this.outcomeCatalog()
+      // re-planned below with fresh prices: never worse than the price the user approved (planOutcomeOrder caps it)
+      const input = { ...outcomeInput(r), ...(approved ? { approvedPrice: approved.price } : {}) }
+      return this.tradeLease(index, { adds: r.side === 'buy' }, async () => {
+        const freeShares = r.side === 'sell' ? await freeOutcomeShares(t, r.coin) : undefined
+        const plan = await planOutcomeOrder(this.client, cat, input, { freeShares, minOrderUsd: t.minOrderUsd, slippage: t.slippage })
+        if (plan.isBuy) await this.outcomeCollateral(t, plan.shares * Number(plan.price))
+        try {
+          const placed = await placeOutcomeOrder(t, cat, input, { plan })
+          return { entry: placed.entry, coin: plan.side.coin, name: `${plan.info.fullTitle} · ${plan.side.name}`, plan }
+        } catch (e) {
+          throw this.capError(e)
+        }
+      })
+    })
+  }
+
+  /** cancel a resting outcome order of the active account */
+  async outcomeCancel(coin: string, oid: number) {
+    return this.acting('cancelled', async () => cancelOutcomeOrder((await this.activeTrader()).t, coin, Number(oid)))
+  }
+
+  /** the active account's outcome positions (from its spot balances), named from the catalog, valued at the mids */
+  async outcomePositions(): Promise<OutcomePosition[]> {
+    const st = await this.status({ balances: true })
+    const spot = ((st.summary as HlAccountSummary | null)?.spot ?? []) as HlAccountSummary['spot']
+    if (!spot.some((b) => b.coin.startsWith('+'))) return []
+    const [cat, mids] = await Promise.all([this.outcomeCatalog().catch(() => null), this.mids()])
+    return outcomePositions(spot.map((b) => ({ coin: b.coin, total: b.total, hold: b.hold, entryNtl: b.entryNtl })), cat, mids)
+  }
+
+  /** a buy pays from the spot balance: move what is missing (at the limit price, + 1 cent) from the main perps balance */
+  private async outcomeCollateral(t: HlTrader, cost: number) {
+    // the builder fee of an outcome BUY is charged in USDC on top of the cost (HIP-4 docs: builder codes), best-effort
+    // by Hyperliquid: keep it on the spot balance too (0.05 % covers our 0.025 %), plus a cent for rounding
+    const need = cost * 1.0005 + 0.01
+    const usdc = (await t.spotBalances()).find((b) => b.coin === 'USDC')
+    const free = usdc ? usdc.total - usdc.hold : 0
+    if (free >= need) return
+    const main = await t.perpBalance('')
+    const move = Math.min(Math.ceil((need - free) * 100) / 100, Math.floor(main.withdrawable * 100) / 100)
+    if (!(move > 0)) throw new Error('Not enough USDC on the trading account for this buy: fund it from your private balance first')
+    await t.usdClassTransfer(usdAmount(move), false)
+  }
+
   /**
    * The active account's last 50 fills. Read again at most every FILLS_TTL_MS, sooner after an action or when the
    * positions moved (see ORDERS_TTL_MS); when a read fails, the last list read is returned.
@@ -1132,17 +1251,24 @@ export class PerpsService {
 
   /** orders share the account's trading lease; the end of the session needs it alone (no order may land on a closed account) */
   private placeOrder(r: OrderRequest, t: HlTrader, index: number, m: HlMarket, px: number, size: number) {
+    return this.tradeLease(index, { dex: m.dex, adds: !r.reduceOnly }, () => this.placeNow(r, t, m, px, size))
+  }
+
+  /**
+   * Run `fn` (an order) under the account's shared trading lease, once the account is on record as open. `dex`: noted on
+   * the record first (a dex the account has no record of would not be closed at the end of the session); `adds`: the
+   * order adds exposure, so a return that could not be sent waits for the user again.
+   */
+  private tradeLease<T>(index: number, o: { dex?: string; adds: boolean }, fn: () => Promise<T>): Promise<T> {
     return withLease(`${this.lock}-trade-${index}`, async () => {
-      // on record first: a dex this account has no record of would not be closed at the end of the session
       const open = await this.change((v) => {
-        if (m.dex) v.book.noteDexes(index, [m.dex])
+        if (o.dex) v.book.noteDexes(index, [o.dex])
         if (v.book.record(index)?.state !== 'open') return false
-        // the account is traded on again: a return that could not be sent leaves it only when the user says so
-        if (!r.reduceOnly) for (const j of v.s.jobs) if (j.accountIndex === index && this.nextTry(v, j) !== undefined) this.touch(j, { retryAt: undefined })
+        if (o.adds) for (const j of v.s.jobs) if (j.accountIndex === index && this.nextTry(v, j) !== undefined) this.touch(j, { retryAt: undefined })
         return true
       })
       if (!open) throw new Error('This session was ended. Nothing was placed.')
-      return this.placeNow(r, t, m, px, size)
+      return fn()
     }, () => {
       throw new Error('This session is being ended. Nothing was placed.')
     }, { shared: true })

@@ -171,6 +171,7 @@ const handlers: Record<string, (a: any) => unknown> = {
   },
   bridgeQuote: (a) => ({ id: 'b1', spend: a.amount, rounded: false, receive: (Number(a.amount) * 0.9955 - 0.2).toFixed(2), receiveSymbol: 'USDC', fees: '≈ 0.65 USDC', eta: 'about a minute', recipient: a.to === 'fresh' ? '0x71C2a9E04b7F3e6A1c8D9e0F1a2B3c4D5e6F7b19' : a.to }),
   perpsStatus: () => perpsStatus,
+  perpsOutcomes: () => [{ coin: '#687360', token: '+687360', outcome: 68736, side: 0, title: 'NFL: Washington Commanders v Houston Texans', payout: 'binary', sideName: 'WAS', shares: 200, hold: 0, cost: 79.86, avgPx: 0.3993, value: 81.2, payoutIfWin: 200 }],
   perpsMarkets: () => ROWS,
   perpsFundQuote: (a) => ({ id: 'q1', accountIndex: 2, account: '0x3c51…', newAccount: false, expiresAt: Date.now() + 60_000, costs: { amount: a.amount, vaultOutflow: (Number(a.amount) * 1.0005 + 0.2).toFixed(2), bridgeFee: (Number(a.amount) * 0.0005).toFixed(2), keeperFee: '0.20', relayFee: '0.31', expectedCredit: (Number(a.amount) - 0.31).toFixed(2), minCredit: (Number(a.amount) - 1.5).toFixed(2) } }),
   perpsOrderPreview: (a) => ({ id: 'p1', coin: a.coin, name: a.coin, side: a.side, size: (Number(a.size) / 91284).toFixed(5), notional: Number(a.size), price: 91_284.5, worstPrice: 91_284.5 * 1.01, markPx: 91_280, leverage: a.leverage, marginMode: 'cross' }),
@@ -201,7 +202,94 @@ const handlers: Record<string, (a: any) => unknown> = {
     pool: '0x9fE46736679d2D9a65F0992F2272dE9f3c7fa6e0', address: PUB, amounts: ['100000000000000000', '150000000000000000', '300000000000000000'],
     paused: false, available: '0', queued: '0', queueLength: '0', claim: null, gas: '20000000000000000', minDepositsCents: [2000, 5000, 10000],
   }),
+  // the check before claiming (POST /api/rewards/check): $320 held, 334 verified points; the meme sell and the fresh
+  // withdrawal not found on chain; one transaction not shown to be this wallet's
+  rewardsCheck: () => ({
+    address: PUB, heldCents: 32_000, points: 334,
+    tasks: [
+      ['make-private', 1, 1, 50, 'verified'], ['private-send', 1, 1, 50, 'verified'], ['private-swap', 1, 1, 100, 'verified'],
+      ['withdraw-fresh', 0, 1, 0, 'withdraw-not-fresh'], ['meme-round', 0, 1, 0, 'meme-sell-missing'], ['perps-round', 0, 1, 0, 'none-found'],
+      ['hyperevm-send', 0, 1, 0, 'none-found'], ['swap-volume', 84, 200, 84, 'partial'], ['meme-volume', 20, 100, 20, 'partial'], ['withdraw-volume', 0, 100, 0, 'withdraw-not-fresh'],
+    ].map(([id, value, target, points, hint]) => ({ id, value, target, points, hint, verified: hint === 'verified', unit: Number(target) > 1 ? 'usd' : 'count', maxPoints: { 'make-private': 50, 'private-send': 50, 'swap-volume': 200, 'perps-round': 125 }[id as string] ?? 100 })),
+    stations: [
+      { level: 0, ok: false, reason: 'claimed', missing: [], requiredCents: 15_000, requiredPoints: 100 },
+      { level: 1, ok: false, reason: 'low-held', missing: [], requiredCents: 40_000, requiredPoints: 300 },
+      { level: 2, ok: false, reason: 'low-held', missing: [], requiredCents: 60_000, requiredPoints: 700 },
+    ],
+    counted: { notes: 2, txs: 6 }, bound: { notes: 0, txs: 0 }, notCounted: [{ reason: 'not-yours', n: 1 }], detail: null,
+  }),
 }
+
+// the Onchain tab: market lists, a token page (with a seeded 1-minute chart), quick buys from ready tickets
+const ocAddr = (i: number) => `0x${(0xa11ce000 + i).toString(16).padStart(8, '0')}${'7c3e91d2b4a6f8e0c1d3a5b7c9e1f3a5'}` as const
+const ocRow = (i: number, symbol: string, name: string, stage: 'new' | 'almost' | 'graduated', mc: number, vol: number, holders: number, ageMin: number, progress: number, privateBuy: boolean | null) => ({
+  address: ocAddr(i), symbol, name, stage, launchpad: i % 3 === 0 ? 'eleos' : 'montra', createdAt: now - ageMin * 60_000, priceUsd: mc / 1e9, marketCapUsd: mc,
+  liquidityUsd: mc * 0.31, volume24hUsd: vol, holders, progressPct: progress, top10HoldPct: 18 + (i % 7) * 4.5, devHoldPct: (i % 4) * 1.5, buys24h: Math.round(vol / 41), sells24h: Math.round(vol / 57), privateBuy,
+})
+const OC = {
+  enabled: true, updatedAt: now, stale: false,
+  new: [
+    ocRow(1, 'MOTH', 'Night Moth', 'new', 6_120, 2_340, 14, 1, 6, true), ocRow(2, 'FOGGY', 'Foggy Dog', 'new', 4_880, 910, 9, 2, 3, true),
+    ocRow(3, 'RIVER', 'River Cat', 'new', 3_410, 400, 6, 4, 2, null), ocRow(4, 'HUSH', 'Hush Puppy', 'new', 8_900, 5_600, 31, 6, 11, true),
+    ocRow(5, 'ECHO', 'Echo', 'new', 2_950, 120, 3, 9, 1, null), ocRow(6, 'WISP', 'Will-o-Wisp', 'new', 5_300, 1_870, 17, 12, 5, true),
+    ocRow(7, 'GLOOM', 'Gloom Frog', 'new', 3_020, 75, 2, 15, 0, null),
+  ],
+  almost: [
+    ocRow(11, 'MIST', 'Morning Mist', 'almost', 41_200, 38_100, 212, 48, 91, true), ocRow(12, 'OWL', 'Barn Owl', 'almost', 36_700, 22_900, 164, 75, 84, true),
+    ocRow(13, 'TIDE', 'Low Tide', 'almost', 30_100, 19_400, 140, 110, 76, true), ocRow(14, 'SHADE', 'Shade', 'almost', 27_400, 8_300, 96, 160, 68, false),
+    ocRow(15, 'DUSK', 'Dusk Bird', 'almost', 24_900, 11_000, 120, 220, 61, true),
+  ],
+  graduated: [
+    ocRow(21, 'HFUN', 'Hypurr Fun', 'graduated', 7_310_000, 1_240_000, 8_412, 60 * 24 * 41, 100, true), ocRow(22, 'GLUE', 'Glue', 'graduated', 2_900_000, 412_000, 3_120, 60 * 24 * 12, 100, true),
+    ocRow(23, 'ELYS', 'Elysian Cat', 'graduated', 410_000, 96_300, 1_204, 60 * 24 * 3, 100, true), ocRow(24, 'CORE', 'Core Coin', 'graduated', 88_000, 29_900, 412, 60 * 7, 100, false),
+    ocRow(25, 'RIVER', 'River', 'graduated', 61_500, 14_200, 300, 60 * 2, 100, true),
+  ],
+}
+const ocAll = () => [...OC.new, ...OC.almost, ...OC.graduated]
+const ocCandles = (seed: number, base: number) => {
+  let x = seed >>> 0
+  const rnd = () => ((x = (x * 1664525 + 1013904223) >>> 0) / 2 ** 32)
+  let p = base * 0.7
+  const t0 = Math.floor(now / 60_000) * 60 - 60 * 60
+  return Array.from({ length: 60 }, (_, i) => {
+    const o = p
+    p = Math.max(base * 0.1, p * (1 + (rnd() - 0.44) * 0.09))
+    return { time: t0 + i * 60, open: o, high: Math.max(o, p) * (1 + rnd() * 0.03), low: Math.min(o, p) * (1 - rnd() * 0.03), close: p, volume: rnd() * 900 }
+  })
+}
+const ocHeld = new Map<string, bigint>([[ocAddr(11).toLowerCase(), e(1_250_000, 18)]])
+Object.assign(handlers, {
+  onchainBoard: () => OC,
+  pricesShown: () => true,
+  onchainSearch: (a: any) => ocAll().filter((r) => `${r.symbol} ${r.name}`.toLowerCase().includes(String(a.query ?? '').toLowerCase())),
+  onchainToken: (a: any) => {
+    const row = ocAll().find((r) => r.address.toLowerCase() === String(a.token).toLowerCase()) ?? null
+    const tradable = row ? row.privateBuy : null
+    return {
+      row, symbol: row?.symbol ?? 'TOKEN', name: row?.name ?? '', decimals: 18, tradable,
+      warnings: tradable === false ? ['Bought in simulation but could not sell (no sell route).'] : [],
+      candles: ocCandles(row ? row.address.charCodeAt(9) * 97 : 7, row?.priceUsd ?? 0.00001),
+    }
+  },
+  ticketStock: () => [{ kind: 'buy', tokenIn: WHYPE, amount: 10n ** 17n, health: 'ok' }, { kind: 'buy', tokenIn: WHYPE, amount: 5n * 10n ** 17n, health: 'ok' }],
+  quickPrepare: (a: any) => ({ token: a.token, buy: a.buyAmount ? { state: 'ready', amountIn: e(Number(a.buyAmount), 18), amountOut: e(Number(a.buyAmount) * 41.36 * 1e5, 18) } : null, sell: a.sellBps ? { state: 'ready' } : null }),
+  buyFast: (a: any) => {
+    const k = String(a.token).toLowerCase()
+    ocHeld.set(k, (ocHeld.get(k) ?? 0n) + e(Number(a.amount) * 41.36 * 1e5, 18))
+    const t = Date.now()
+    return delay({ hash: HASH, viaTicket: true, path: 'ticket', timeline: [{ mark: 'click', at: t }, { mark: 'signed', at: t + 12 }, { mark: 'relayer-sent', at: t + 560 }, { mark: 'included', at: t + 612 }] }, 650)
+  },
+  sellFast: (a: any) => {
+    const k = String(a.token).toLowerCase()
+    ocHeld.set(k, ((ocHeld.get(k) ?? 0n) * BigInt(10_000 - Number(a.fractionBps))) / 10_000n)
+    const t = Date.now()
+    return delay({ hash: HASH, viaTicket: false, path: 'prepared', timeline: [{ mark: 'click', at: t }, { mark: 'relayer-sent', at: t + 590 }, { mark: 'included', at: t + 640 }] }, 680)
+  },
+  privateBalances: () => [
+    ...portfolio().rows.filter((r) => r.private > 0n).map((r) => ({ token: r.token, symbol: r.symbol, decimals: r.decimals, balance: r.private, notes: 2 })),
+    ...[...ocHeld].filter(([, v]) => v > 0n).map(([k, v]) => ({ token: k, symbol: ocAll().find((r) => r.address.toLowerCase() === k)?.symbol ?? '?', decimals: 18, balance: v, notes: 1 })),
+  ],
+})
 
 const listeners: ((m: any) => void)[] = []
 ;(globalThis as any).chrome = {

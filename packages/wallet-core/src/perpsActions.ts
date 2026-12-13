@@ -76,6 +76,8 @@ export function perpsActions(resolve: PerpsResolver, run: Run = (fn) => fn()): R
       return (await svc()).mids(dexes)
     },
     perpsSummary: async () => (await svc()).summary(),
+    /** HIP-4 outcome (prediction) shares of the active account, named from the wallet's own catalog */
+    perpsOutcomes: async () => (await svc()).outcomePositions(),
     perpsFills: async () => (await svc()).fills(),
     perpsFundQuote: async (a) => (await svc()).fundQuote(str(a?.amount, 'amount', 16)),
     perpsFund: async (a) => {

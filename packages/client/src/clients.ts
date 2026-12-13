@@ -276,6 +276,46 @@ export class IndexerClient {
   }
 
   /**
+   * where each nullifier was spent, WITH its transaction where the indexer knows it: rows restored from a device cache
+   * carry none, so their pages (the same for everyone) are read again, once per page. null = unspent.
+   */
+  async nullifierTxs(pool: string, nullifiers: string[]): Promise<({ block: number; tx: string | null } | null)[]> {
+    await this.syncNullifiers(pool)
+    const s = this.setOf(pool.toLowerCase())
+    const pages = new Map<number, Promise<IndexedNullifier[]>>()
+    const page = (seq: number) => {
+      const p = Math.floor(seq / INDEXER_PAGE) * INDEXER_PAGE
+      if (!pages.has(p)) pages.set(p, this.get(`/v1/pools/${pool}/nullifiers?from=${p}`).then((r) => r.nullifiers as IndexedNullifier[]))
+      return pages.get(p)!
+    }
+    return Promise.all(nullifiers.map(async (n) => {
+      const r = s.byValue.get(n.toLowerCase())
+      if (!r) return null
+      if (!r.tx && r.seq >= 0) {
+        const hit = (await page(r.seq)).find((x) => x.nullifier.toLowerCase() === r.nullifier.toLowerCase())
+        if (hit?.tx) {
+          r.tx = hit.tx
+          if (!r.block) r.block = hit.block
+        }
+      }
+      return { block: r.block, tx: r.tx ?? null }
+    }))
+  }
+
+  /** the block and transaction that created each leaf (`indexes`), read from the indexer's pages (once per page) */
+  async commitmentTxs(pool: string, indexes: number[]): Promise<Map<number, { block: number | null; tx: string | null }>> {
+    const pages = new Map<number, Promise<IndexedCommitment[]>>()
+    const out = new Map<number, { block: number | null; tx: string | null }>()
+    await Promise.all(indexes.map(async (i) => {
+      const p = Math.floor(i / INDEXER_PAGE) * INDEXER_PAGE
+      if (!pages.has(p)) pages.set(p, this.get(`/v1/pools/${pool}/commitments?from=${p}`).then((r) => r.commitments as IndexedCommitment[]))
+      const row = (await pages.get(p)!).find((c) => c.index === i)
+      out.set(i, { block: row?.block ?? null, tx: row?.tx ?? null })
+    }))
+    return out
+  }
+
+  /**
    * The transaction that spent the first spent one of `nullifiers` (as the indexer says: check its receipt), or null when
    * none is spent. Rows restored from a device cache have no transaction: their page (the same for everyone) is read again.
    */

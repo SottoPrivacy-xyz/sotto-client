@@ -17,6 +17,8 @@ import type { SottoKeys } from './keys'
 import { perpsAccount } from './perpsFunding'
 import { HyperliquidClient } from './hyperliquid'
 import { HlTrader, usdAmount, type HlAccountSummary, type PlacedOrder } from './hlTrading'
+import { isOutcomeToken } from './hlOutcomeMeta'
+import { sellOutcomeAtMarket } from './hlOutcomes'
 
 export type RotationMode = 'perSession' | 'perPosition'
 export type DeriveHlAccount = (keys: SottoKeys, index: number) => PrivateKeyAccount
@@ -209,7 +211,14 @@ export interface CloseOptions {
 const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e))
 
 /**
- * Cancel all orders, close all perp positions (reduce-only IOC), sell spot tokens to USDC, pull HIP-3 dex collateral
+ * Outcome shares that could not be sold (no bids) and are worth less than this at the mid are left behind when a
+ * session ends (like USDC under the 1 USDC a return needs): a losing side near 0 with no buyers could otherwise hold an
+ * account open until a market months away settles. Shares are always offered for sale first (closeEverything).
+ */
+export const OUTCOME_DUST_USD = 1
+
+/**
+ * Cancel all orders, close all perp positions (reduce-only IOC), sell spot tokens and HIP-4 outcome shares to USDC, pull HIP-3 dex collateral
  * back to the main perp balance and gather all USDC in one balance. Leaves dust it cannot trade (Hyperliquid's $10
  * minimum) and reports it. Never transfers anything out of the account.
  */
@@ -233,6 +242,21 @@ export async function closeEverything(t: HlTrader, o: CloseOptions = {}): Promis
 
   for (const b of await t.spotBalances()) {
     if (b.coin === 'USDC' || b.total - b.hold <= 0) continue
+    if (isOutcomeToken(b.coin)) {
+      // HIP-4 outcome shares: ALWAYS offered at market on their own book, however little they are worth now (outcomes
+      // have no $10 minimum, and a long shot at 1 cent still pays 1 USDC a share if it wins). Only what cannot be sold
+      // and is worth under OUTCOME_DUST_USD is left behind (see `flat` below).
+      if (b.total - b.hold < 1) {
+        report.leftovers.push({ coin: b.coin, size: b.total, usdValue: b.usdValue, reason: 'less than one outcome share' })
+        continue
+      }
+      try {
+        report.sold.push({ coin: b.coin, result: await sellOutcomeAtMarket(t, b.coin, b.total - b.hold, { slippage: o.slippage }) })
+      } catch (e) {
+        report.sold.push({ coin: b.coin, result: { error: errMsg(e) } })
+      }
+      continue
+    }
     const pair = t.markets.spotPairOf(b.coin)
     if (!pair) {
       report.leftovers.push({ coin: b.coin, size: b.total, usdValue: b.usdValue, reason: 'no USDC pair' })
@@ -279,7 +303,16 @@ export async function closeEverything(t: HlTrader, o: CloseOptions = {}): Promis
 
   const summary = await t.summary()
   for (const p of summary.perps.flatMap((x) => x.positions)) report.leftovers.push({ coin: p.coin, size: p.size, usdValue: Math.abs(p.positionValue), reason: 'position still open' })
-  const flat = summary.perps.every((p) => p.positions.length === 0) && summary.openOrders.length === 0
+  // outcome shares still held that are worth something: the account is not done (they would be left on an account the
+  // wallet stops showing). Below OUTCOME_DUST_USD they are left, like spot dust under the $10 minimum.
+  const outcomesLeft = summary.spot.filter((b) => isOutcomeToken(b.coin) && b.total > 0 && b.usdValue >= OUTCOME_DUST_USD)
+  for (const b of outcomesLeft) {
+    if (!report.leftovers.some((l) => l.coin === b.coin)) report.leftovers.push({ coin: b.coin, size: b.total, usdValue: b.usdValue, reason: 'outcome shares not sold: sell them or wait until the market settles' })
+  }
+  for (const b of summary.spot.filter((x) => isOutcomeToken(x.coin) && x.total > 0 && x.usdValue < OUTCOME_DUST_USD)) {
+    if (!report.leftovers.some((l) => l.coin === b.coin)) report.leftovers.push({ coin: b.coin, size: b.total, usdValue: b.usdValue, reason: 'outcome shares no one would buy, worth less than $1 now: left on the account' })
+  }
+  const flat = summary.perps.every((p) => p.positions.length === 0) && summary.openOrders.length === 0 && outcomesLeft.length === 0
   const usdc = to === 'perp'
     ? summary.perps.find((p) => p.dex === '')?.withdrawable ?? 0
     : (summary.spot.find((b) => b.coin === 'USDC')?.total ?? 0) - (summary.spot.find((b) => b.coin === 'USDC')?.hold ?? 0)

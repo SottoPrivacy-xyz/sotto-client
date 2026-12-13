@@ -62,8 +62,10 @@ export interface SottoSession {
  * 'hyperevmHype': sotto_hyperEvmQuote accepts `asset: 'HYPE'` (the recipient gets native HYPE); never send `asset`
  * to a wallet without it (an older one would ignore it and pay out USDC).
  * 'dapp': the small tier of third-party sites (their client is @sottoprivacy/sdk/dapp); never reported to the official site.
+ * 'hlOutcomes': HIP-4 outcome (prediction) markets through sotto_perpsOrder / sotto_perpsCancel on a '#…' coin; a
+ * wallet without it refuses such a coin, so never send one to it.
  */
-export type SottoCapability = 'swap' | 'tickets' | 'perps' | 'perpsFunding' | 'balances' | 'hlSpot' | 'hyperevm' | 'hyperevmHype' | 'dapp'
+export type SottoCapability = 'swap' | 'tickets' | 'perps' | 'perpsFunding' | 'balances' | 'hlSpot' | 'hyperevm' | 'hyperevmHype' | 'hlOutcomes' | 'dapp'
 
 /** what the recipient gets on HyperEVM (the private balance pays USDC either way) */
 export type SottoHyperEvmAsset = 'USDC' | 'HYPE'
@@ -304,12 +306,16 @@ export interface SottoSpotBalance {
   /** on hold for resting orders */
   hold: number
   usdValue: number
+  /** what was paid for the balance held (Hyperliquid's entryNtl; outcome shares '+…' carry it), when the wallet sends it */
+  entryNtl?: number
 }
 
 export interface SottoPerpsOrderParams {
   /**
    * Hyperliquid coin id: 'BTC', 'xyz:TSLA' (perps) or a spot pair '@107', 'PURR/USDC'. A spot order has leverage 1 and
    * no tp / sl / reduceOnly; buys move USDC from the account's perps balance to its spot balance first.
+   * '#<10 * outcome + side>': one side of a HIP-4 outcome market (capability 'hlOutcomes'): like spot, sized in whole
+   * shares by `sizeCoin`, `limitPx` in USDC per share between 0 and 1.
    */
   coin: string
   isBuy: boolean

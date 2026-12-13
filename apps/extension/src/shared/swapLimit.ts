@@ -37,3 +37,13 @@ export function costRows(q: { spent: string | bigint; limit: SwapLimitWire }, fr
     ...(merges > 0 ? [['Transactions', `up to ${merges + 1}: parts of your balance are joined first`] as [string, string]] : []),
   ]
 }
+
+/**
+ * Nothing can pay the relayer fee of this quote (sotto_quote's `noFeeFunds`, for the popup): no fee in the input, none
+ * from a WHYPE note within the limit, and the fee plan refuses with "no fee funds" (a token the relayer cannot price and
+ * no private WHYPE note; a ticket-held one counts, it pays a user's action). Any other refusal: not said here.
+ */
+export async function quoteNoFeeFunds(q: { spent?: bigint; limit?: SwapLimit }, preview: (amountIn: bigint) => Promise<unknown>, noFee: (e: unknown) => boolean): Promise<boolean> {
+  if (!q.limit || q.spent !== q.limit.amountIn || q.limit.cap.fee > 0n) return false
+  return preview(q.limit.amountIn).then(() => false, noFee)
+}

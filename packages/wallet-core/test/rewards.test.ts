@@ -10,12 +10,13 @@ import assert from 'node:assert/strict'
 import { decodeFunctionData, toFunctionSelector, type Address } from 'viem'
 
 import {
-  REWARDS_CONFIG, REWARD_TASKS, RewardBook, applyAction, barProgress, claimCalldata, emptyProgress, parseProgress, parseRewardLevel, parseRewardStatus,
+  COUNTED_TASKS, REWARDS_CONFIG, REWARD_TASKS, RewardBook, applyAction, barProgress, claimCalldata, emptyProgress, parseProgress, parseRewardLevel, parseRewardStatus,
   rewardStatus, rewardsConnectMethods, REWARDS_METHOD, REWARDS_USER_ABI, REWARDS_ATTEST_PATH, attestRefusalMessage, parseAttestResult,
   parseRewardAttestation, requestRewardAttestation, stationClaimPhase, stationClaimPhases, CLAIM_STATE, type RewardProgress, type RewardTextStore,
 } from '../src/rewards'
 import { SottoConnect, type ConnectBackend, type ConnectGrants, type ConnectWallet } from '../src/connect'
 import type { DoneAction } from '../src/actions'
+import { REWARDS_DISCLOSE_METHOD, RewardClaimError, type RewardDisclosure } from '../src/rewardsProof'
 import { EncryptedStore, SottoKeys } from '@sotto/client'
 import { MemoryKV } from '../src/kv'
 
@@ -45,14 +46,23 @@ test('the config: stations at 100 / 300 / 700 points, unique ids, short titles, 
   assert.equal(new Set(REWARD_TASKS.map((t) => t.id)).size, REWARD_TASKS.length)
   for (const t of REWARD_TASKS) {
     assert.ok(t.title.length <= 32, `short title: ${t.title}`)
-    assert.ok(t.points > 0)
+    // only what the site can verify on chain gives points
+    assert.equal(t.points > 0, t.verifiable, `${t.id}: points only when verifiable`)
     if (t.unit === 'usd') assert.ok(t.title.includes(`$${t.target}`), `the title names the volume: ${t.title}`)
   }
   const swapVol = REWARD_TASKS.find((t) => t.id === 'swap-volume')!
   assert.ok(swapVol.target >= 200 && swapVol.points === swapVol.target, '1 point per $1, $200 for the main volume task')
-  // a site-only user (no extension tasks) can still reach station 3
-  const siteOnly = REWARD_TASKS.filter((t) => t.site !== null).reduce((n, t) => n + t.points, 0)
+  // the ids stored progress refers to are all still there (the unverifiable ones at 0 points)
+  assert.deepEqual(REWARD_TASKS.map((t) => t.id), [
+    'make-private', 'private-send', 'private-swap', 'withdraw-fresh', 'meme-round', 'order-placed', 'order-filled', 'perps-round', 'hyperevm-send',
+    'sotto-connect', 'use-extension', 'swap-volume', 'meme-volume', 'withdraw-volume',
+  ])
+  assert.deepEqual(REWARD_TASKS.filter((t) => !t.verifiable).map((t) => t.id), ['order-placed', 'order-filled', 'sotto-connect', 'use-extension'])
+  assert.deepEqual(COUNTED_TASKS.map((t) => t.id), REWARD_TASKS.filter((t) => t.verifiable).map((t) => t.id))
+  // a site-only user (no extension tasks) can still reach station 3, with verifiable tasks only
+  const siteOnly = COUNTED_TASKS.filter((t) => t.site !== null).reduce((n, t) => n + t.points, 0)
   assert.ok(siteOnly >= REWARDS_CONFIG.stations[2], `site-only max ${siteOnly}`)
+  assert.equal(COUNTED_TASKS.reduce((n, t) => n + t.points, 0), 1025)
 })
 
 test('station 1 after one deposit and one private send (two one-off tasks, 100 points)', () => {
@@ -88,11 +98,11 @@ test('volume tasks give points as volume accrues (1 point per $1, capped); one-o
   assert.deepEqual([t('swap-volume').value, t('swap-volume').points, t('swap-volume').done], [60, 60, false])
   assert.deepEqual([t('meme-volume').value, t('meme-volume').points], [55.5, 55])
   assert.deepEqual([t('withdraw-volume').value, t('withdraw-volume').points, t('withdraw-volume').done], [100, 100, true]) // capped
-  assert.equal(t('private-swap').points, 50)
-  assert.equal(t('meme-round').points, 75) // a buy and a sell
-  assert.equal(t('withdraw-fresh').points, 75)
-  assert.equal(s.points, 60 + 55 + 100 + 50 + 75 + 75)
-  assert.equal(s.reached, 1) // 415 >= 300
+  assert.equal(t('private-swap').points, 100)
+  assert.equal(t('meme-round').points, 100) // a buy and a sell
+  assert.equal(t('withdraw-fresh').points, 100)
+  assert.equal(s.points, 60 + 55 + 100 + 100 + 100 + 100)
+  assert.equal(s.reached, 1) // 515 >= 300
   // a missing or bad USD value counts the action, adds no volume
   const q = run([{ kind: 'swap' }, { kind: 'swap', usd: Number.NaN }, { kind: 'swap', usd: -5 }])
   assert.equal(q.c.swap, 3)
@@ -108,28 +118,34 @@ test('pairs: a meme round needs a buy AND a sell, a perps round an open AND a cl
   assert.equal(s.tasks.find((t) => t.id === 'perps-round')!.done, true)
 })
 
-test('station 3 takes real use: everything a site user can do with ~$200 of volume', () => {
+test('station 3 takes real use: every one-off a site user can do and ~$200 of volume', () => {
   const all: DoneAction[] = [
-    { kind: 'shield' }, { kind: 'send', usd: 1 }, { kind: 'swap', usd: 200 }, { kind: 'memeBuy', usd: 50 }, { kind: 'memeSell', usd: 50 },
-    { kind: 'withdraw', usd: 100, fresh: true }, { kind: 'orderPlaced' }, { kind: 'orderFilled' }, { kind: 'perpsOpen' }, { kind: 'perpsClose' },
+    { kind: 'shield' }, { kind: 'send', usd: 1 }, { kind: 'swap', usd: 100 }, { kind: 'memeBuy', usd: 25 }, { kind: 'memeSell', usd: 25 },
+    { kind: 'withdraw', usd: 50, fresh: true }, { kind: 'orderPlaced' }, { kind: 'orderFilled' }, { kind: 'perpsOpen' }, { kind: 'perpsClose' },
   ]
   const s = rewardStatus(run(all))
-  assert.equal(s.points, 925)
+  // 50 + 50 + 100 + 100 + 100 + 125 one-offs, $100 + $50 + $50 of volume; orders give nothing
+  assert.equal(s.points, 725)
   assert.equal(s.reached, 2)
   assert.equal(barProgress(s), 1)
   // without the volume the one-offs alone stay below station 3
   const oneOffs = rewardStatus(run(all.map((a) => ('usd' in a ? { ...a, usd: 0 } : a)) as DoneAction[]))
   assert.ok(oneOffs.points < 700, `one-offs only: ${oneOffs.points}`)
+  // without perps: all the volume tasks are needed ($400)
+  const noPerps = rewardStatus(run(all.filter((a) => a.kind !== 'perpsOpen' && a.kind !== 'perpsClose')))
+  assert.ok(noPerps.points < 700, `no perps: ${noPerps.points}`)
 })
 
-test('the extension book counts "Use the extension"; a connect approval counts "Connect with Sotto Connect"', () => {
+test('tasks without an on-chain trace give no points: orders, the connection, using the extension', () => {
   const p = applyAction(emptyProgress(T0), { kind: 'swap', usd: 1 }, T0, { extension: true })
   assert.equal(rewardStatus(p).tasks.find((t) => t.id === 'use-extension')!.done, true)
-  const q = run([{ kind: 'connect' }, { kind: 'hyperEvm', usd: 5 }])
+  assert.equal(rewardStatus(p).tasks.find((t) => t.id === 'use-extension')!.points, 0)
+  const q = run([{ kind: 'connect' }, { kind: 'hyperEvm', usd: 5 }, { kind: 'orderPlaced' }, { kind: 'orderFilled' }])
   const s = rewardStatus(q)
   assert.equal(s.tasks.find((t) => t.id === 'sotto-connect')!.done, true)
   assert.equal(s.tasks.find((t) => t.id === 'hyperevm-send')!.done, true)
   assert.equal(s.tasks.find((t) => t.id === 'use-extension')!.done, false)
+  assert.equal(s.points, 100, 'the HyperEVM send only')
 })
 
 test('a done task stays done (sticky), even if a later version raises the target', () => {
@@ -181,7 +197,7 @@ test('RewardBook: the first read starts tracking; actions persist; concurrent re
   assert.equal(p.c.swap, 2)
   assert.equal(p.c.swapUsd, 25)
   assert.equal(p.c.shield, 1)
-  assert.equal((await again.status()).points, 25 + 50 + 50) // $25 of swaps, the first swap, the deposit
+  assert.equal((await again.status()).points, 25 + 100 + 50) // $25 of swaps, the first swap, the deposit
 })
 
 test('RewardBook: a failing store loses the count, never throws into the action', async () => {
@@ -265,17 +281,26 @@ test('attestation params from an account call are checked', () => {
   assert.throws(() => parseRewardAttestation({ level: 5, deadline: '1', signature: SIG }))
 })
 
+const NUMS = { heldCents: 0, requiredCents: 0, points: 0, requiredPoints: 0 }
+const DISCLOSURE: RewardDisclosure = { v: 1, chainId: 99901, vault: '0x00000000000000000000000000000000000000Bb', claimant: '0x00000000000000000000000000000000000000aA', held: [], actions: [] }
+
 test('refusal messages say plainly what is missing', () => {
   assert.equal(
-    attestRefusalMessage({ level: 1, reason: 'low-deposit', depositedCents: 4_099, requiredCents: 5_000 }),
-    'Station 2 needs $50 deposited from this address; you have $40.',
+    attestRefusalMessage({ ...NUMS, level: 1, reason: 'low-held', heldCents: 4_099, requiredCents: 60_000 }),
+    'Hold $600 in your private balance; you hold $40.',
   )
+  assert.equal(attestRefusalMessage({ ...NUMS, level: 2, reason: 'low-held', requiredCents: 10_000 }), 'Hold $100 in your private balance; you hold $0.')
   assert.equal(
-    attestRefusalMessage({ level: 2, reason: 'low-deposit', depositedCents: 0, requiredCents: 10_000 }),
-    'Station 3 needs $100 deposited from this address; you have $0.',
+    attestRefusalMessage({ ...NUMS, level: 2, reason: 'low-points', points: 450, requiredPoints: 700, missing: ['perps-round', 'withdraw-volume'] }),
+    'Station 3 needs 700 points from private actions Sotto can check; yours count 450. Not verified yet: Fund perps and bring it back, Withdrawals: $100.',
   )
-  assert.equal(attestRefusalMessage({ level: 0, reason: 'claimed', depositedCents: 0, requiredCents: 0 }), 'This address has already claimed station 1.')
-  assert.equal(attestRefusalMessage({ level: 2, reason: 'claimed', depositedCents: 0, requiredCents: 0 }), 'This address has already claimed station 3.')
+  assert.match(
+    attestRefusalMessage({ ...NUMS, level: 2, reason: 'low-points', missing: ['make-private', 'private-send', 'private-swap', 'withdraw-fresh', 'meme-round', 'swap-volume'] }),
+    /Not verified yet: Make funds private, Send privately, Swap privately, Withdraw to a fresh address and 2 more\.$/,
+  )
+  assert.match(attestRefusalMessage({ ...NUMS, level: 0, reason: 'bound' }), /another address\. Each can back one address only\.$/)
+  assert.equal(attestRefusalMessage({ ...NUMS, level: 0, reason: 'claimed' }), 'This address has already claimed station 1.')
+  assert.equal(attestRefusalMessage({ ...NUMS, level: 2, reason: 'claimed' }), 'This address has already claimed station 3.')
 })
 
 const fakeFetch = (status: number, body: unknown, seen?: { url?: string; init?: RequestInit }) =>
@@ -290,29 +315,35 @@ test('requestRewardAttestation: signed, refused, server error, garbage', async (
     'https://sottoprivacy.xyz',
     '0x00000000000000000000000000000000000000aa',
     2,
-    { turnstileToken: 'tok', fetchImpl: fakeFetch(200, { data: { ok: true, level: 2, deadline: '1800000000', signature: SIG, depositedCents: 12_000, requiredCents: 10_000 } }, seen) },
+    { turnstileToken: 'tok', disclosure: DISCLOSURE, fetchImpl: fakeFetch(200, { data: { ok: true, level: 2, deadline: '1800000000', signature: SIG, heldCents: 62_000, requiredCents: 60_000, points: 720, requiredPoints: 700 } }, seen) },
   )
   assert.equal(seen.url, `https://sottoprivacy.xyz${REWARDS_ATTEST_PATH}`)
   assert.equal(seen.init?.method, 'POST')
-  // only the address, the level and the human-check token leave the wallet (no points, no tasks)
-  assert.deepEqual(JSON.parse(String(seen.init?.body)), { address: '0x00000000000000000000000000000000000000aa', level: 2, turnstileToken: 'tok' })
-  assert.deepEqual(ok, { level: 2, deadline: 1_800_000_000n, signature: SIG, depositedCents: 12_000, requiredCents: 10_000 })
+  // the address, the level, the human-check token and the wallet's disclosure (its own local points never)
+  assert.deepEqual(JSON.parse(String(seen.init?.body)), { address: '0x00000000000000000000000000000000000000aa', level: 2, turnstileToken: 'tok', disclosure: DISCLOSURE })
+  assert.deepEqual(ok, { level: 2, deadline: 1_800_000_000n, signature: SIG, heldCents: 62_000, requiredCents: 60_000, points: 720, requiredPoints: 700 })
 
   await assert.rejects(
-    requestRewardAttestation('', '0x00000000000000000000000000000000000000aa', 1, { fetchImpl: fakeFetch(200, { data: { ok: false, level: 1, reason: 'low-deposit', depositedCents: 4_000, requiredCents: 5_000, message: 'ignored' } }) }),
-    (e: Error & { reason?: string }) => e.message === 'Station 2 needs $50 deposited from this address; you have $40.' && e.reason === 'low-deposit',
+    requestRewardAttestation('', '0x00000000000000000000000000000000000000aa', 1, { fetchImpl: fakeFetch(200, { data: { ok: false, level: 1, reason: 'low-held', heldCents: 4_000, requiredCents: 60_000, points: 0, requiredPoints: 300, missing: [], message: 'ignored' } }) }),
+    (e: Error & { reason?: string }) => e.message === 'Hold $600 in your private balance; you hold $40.' && e.reason === 'low-held',
   )
   await assert.rejects(
-    requestRewardAttestation('', '0x00000000000000000000000000000000000000aa', 1, { fetchImpl: fakeFetch(503, { error: { code: 'unavailable', message: 'The deposit check is not available right now.' } }) }),
-    /The deposit check is not available right now\./,
+    requestRewardAttestation('', '0x00000000000000000000000000000000000000aa', 2, { fetchImpl: fakeFetch(200, { data: { ok: false, level: 2, reason: 'low-points', heldCents: 70_000, requiredCents: 60_000, points: 450, requiredPoints: 700, missing: ['perps-round', 'not-a-task'], message: 'ignored' } }) }),
+    (e: Error & { missing?: string[] }) => e.message.endsWith('Not verified yet: Fund perps and bring it back.') && e.missing?.length === 1,
+  )
+  await assert.rejects(
+    requestRewardAttestation('', '0x00000000000000000000000000000000000000aa', 1, { fetchImpl: fakeFetch(503, { error: { code: 'unavailable', message: 'The claim check is not available right now.' } }) }),
+    /The claim check is not available right now\./,
   )
   await assert.rejects(requestRewardAttestation('', '0x00000000000000000000000000000000000000aa', 1, { fetchImpl: fakeFetch(200, { data: { ok: true, level: 1 } }) }), /unexpected/)
   // an answer for another level than asked is refused
   await assert.rejects(
-    requestRewardAttestation('', '0x00000000000000000000000000000000000000aa', 1, { fetchImpl: fakeFetch(200, { data: { ok: true, level: 2, deadline: '1', signature: SIG, depositedCents: 0, requiredCents: 0 } }) }),
+    requestRewardAttestation('', '0x00000000000000000000000000000000000000aa', 1, { fetchImpl: fakeFetch(200, { data: { ok: true, level: 2, deadline: '1', signature: SIG, ...NUMS } }) }),
     /unexpected/,
   )
-  assert.equal(parseAttestResult({ ok: true, level: 3, deadline: '1', signature: SIG, depositedCents: 0, requiredCents: 0 }), null)
+  assert.equal(parseAttestResult({ ok: true, level: 3, deadline: '1', signature: SIG, ...NUMS }), null)
+  // the old answer shape (deposits only) is not taken
+  assert.equal(parseAttestResult({ ok: false, level: 1, reason: 'low-deposit', depositedCents: 1, requiredCents: 2 }), null)
 })
 
 // ------------------------------------------------------------------ Sotto Connect hooks
@@ -364,12 +395,49 @@ function setup(shared = true) {
     },
   }
   const c = new SottoConnect(b, { officialDomains: ['sottoprivacy.xyz'], dev: false })
-  b.extraMethods = rewardsConnectMethods({ book: () => book, takeDepositPrepared: (o) => c.takeDepositPrepared(o) })
+  const disclosed: { origin: string; claimant: Address; requiredCents: number; check?: boolean }[] = []
+  b.extraMethods = rewardsConnectMethods({
+    book: () => book,
+    takeDepositPrepared: (o) => c.takeDepositPrepared(o),
+    disclose: async (origin, o) => {
+      disclosed.push({ origin, ...o })
+      if (o.requiredCents > 1_000_000 && !o.check) throw new RewardClaimError('Hold $10,001 in your private balance; you hold $5.')
+      return { ...DISCLOSURE, claimant: o.claimant }
+    },
+  })
   // WHYPE at $40 (cached, as the perps mid would give it)
   ;(c.pricer as unknown as { cache: Map<string, { ppu: number; at: number }> }).cache.set(`31337:${WHYPE.toLowerCase()}`, { ppu: 40 / 1e18, at: T0 })
   const settled = () => new Promise<void>((r) => { onDone = r })
-  return { c, actions, book, settled, req: (m: string, p?: unknown) => c.handle(SITE, { method: m, params: p }) }
+  return { c, b, actions, book, settled, disclosed, req: (m: string, p?: unknown) => c.handle(SITE, { method: m, params: p }) }
 }
+
+test('sotto_rewardsDisclose: the official site only, connected with the balance shared; checked params; a wallet-side refusal is a plain sentence', async () => {
+  const claimant = '0x00000000000000000000000000000000000000aa'
+  let x = setup(false)
+  await assert.rejects(() => x.req(REWARDS_DISCLOSE_METHOD, { claimant, requiredCents: 1 }), (e: { code?: number }) => e.code === 4100)
+  await x.req('sotto_connect', { wantBalances: false })
+  await assert.rejects(() => x.req(REWARDS_DISCLOSE_METHOD, { claimant, requiredCents: 1 }), (e: { code?: number }) => e.code === 4100, 'not without the balance shared')
+  x = setup()
+  await x.req('sotto_connect', { wantBalances: true })
+  await assert.rejects(() => x.c.handle('https://evil.example', { method: REWARDS_DISCLOSE_METHOD, params: { claimant, requiredCents: 1 } }), (e: { code?: number }) => e.code === 4100)
+  assert.equal(x.disclosed.length, 0, 'nothing built for anyone else')
+  const d = (await x.req(REWARDS_DISCLOSE_METHOD, { claimant, requiredCents: 60_000 })) as RewardDisclosure
+  assert.equal(d.claimant, '0x00000000000000000000000000000000000000AA')
+  assert.deepEqual(x.disclosed, [{ origin: SITE, claimant: '0x00000000000000000000000000000000000000AA', requiredCents: 60_000 }])
+  for (const p of [{ claimant: 'nope', requiredCents: 1 }, { claimant, requiredCents: -1 }, { claimant, requiredCents: 1.5 }, { claimant }]) {
+    await assert.rejects(() => x.req(REWARDS_DISCLOSE_METHOD, p), (e: { code?: number }) => e.code === -32602, JSON.stringify(p))
+  }
+  await assert.rejects(() => x.req(REWARDS_DISCLOSE_METHOD, { claimant, requiredCents: 1_000_001 }), (e: { code?: number; message?: string }) => e.code === -32602 && /^Hold \$10,001/.test(e.message ?? ''))
+  // a check before claiming: the flag reaches the wallet (it then proves what it holds instead of refusing); only `true`
+  await x.req(REWARDS_DISCLOSE_METHOD, { claimant, requiredCents: 1_000_001, check: true })
+  assert.deepEqual(x.disclosed.at(-1), { origin: SITE, claimant: '0x00000000000000000000000000000000000000AA', requiredCents: 1_000_001, check: true })
+  for (const check of [false, 'yes', 1]) {
+    await assert.rejects(() => x.req(REWARDS_DISCLOSE_METHOD, { claimant, requiredCents: 1, check }), (e: { code?: number }) => e.code === -32602, String(check))
+  }
+  // a wallet that cannot build it says so (4200)
+  x.b.extraMethods = rewardsConnectMethods({ book: () => x.book, takeDepositPrepared: () => false })
+  await assert.rejects(() => x.req(REWARDS_DISCLOSE_METHOD, { claimant, requiredCents: 1 }), (e: { code?: number }) => e.code === 4200)
+})
 
 test('Sotto Connect: a swap into a meme (no session), a quick buy and a quick sell reach onAction as meme trades with their USD value', async () => {
   const x = setup()

@@ -13,9 +13,11 @@ import { h, call, errBox, setErr, action, errorBlock, type Child } from './dom'
 import { icon, tokenAvatar, usd, pct, dir, price, overlay, segmented } from './ui'
 import { stageBox, PRIVATE_STEPS } from './stage'
 import type { Ctx } from './wallet'
+import { BRAND } from '../brand'
 
 const PUBLIC_NOTE = "This account and its trades are public on Hyperliquid and visibly funded from the Sotto pool. It isn't linked to your wallet."
 const FAVORITES = ['BTC', 'ETH', 'HYPE', 'SOL']
+const PREDICT_URL = `${BRAND.links.find((l) => l.id === 'website')?.url ?? 'https://sottoprivacy.xyz'}/app/predict`
 const FUND_STEPS = ['Private payment', 'Bridge', 'Credited on Hyperliquid', 'Ready']
 const FUND_STEP: Record<string, number> = { submitting: 0, 'vault-error': 0, 'vault-sent': 1, relaying: 2, credited: 3, ready: 4 }
 
@@ -28,8 +30,9 @@ export async function perpsHome(ctx: Ctx, body: HTMLElement) {
   const market = h('section', { class: 'pmarket' })
   const order = h('section', { class: 'porder' })
   const positions = h('section', { class: 'ppos', 'data-testid': 'perps-positions' })
+  const predictions = h('section', { class: 'ppos', 'data-testid': 'predictions' })
   const note = h('p', { class: 'note public small', 'data-testid': 'perps-public-note' }, icon('info', 14), h('span', null, PUBLIC_NOTE))
-  body.append(acct, market, order, positions, note)
+  body.append(acct, market, order, positions, predictions, note)
 
   let st: any
   let rows: any[] = []
@@ -147,6 +150,29 @@ export async function perpsHome(ctx: Ctx, body: HTMLElement) {
 
   drawMarket()
   drawOrder()
+  drawPredictions(predictions, !!st.active)
+}
+
+/**
+ * Prediction shares (HIP-4 outcome markets) of the same one-time account: bought on the site's Predict page, which asks
+ * this wallet to check and sign each order (Sotto Connect 'hlOutcomes'); Withdraw sells them at market first.
+ */
+function drawPredictions(box: HTMLElement, active: boolean) {
+  const open = h('button', { class: 'link-btn', 'data-testid': 'open-predict', onclick: () => void chrome.tabs.create({ url: PREDICT_URL }) }, icon('external', 14), 'Prediction markets on sottoprivacy.xyz')
+  const head = h('div', { class: 'coins-head' }, h('h2', null, 'Predictions'))
+  const list = h('div', { 'data-testid': 'predictions-list' })
+  box.replaceChildren(head, list, open)
+  if (!active) { list.replaceChildren(h('div', { class: 'empty-line', 'data-testid': 'predictions-empty' }, 'Add funds, then pick a market on the Predict page.')); return }
+  list.replaceChildren(h('span', { class: 'skeleton w160' }))
+  void call('perpsOutcomes').then((ps: any[]) => {
+    if (!ps.length) return void list.replaceChildren(h('div', { class: 'empty-line', 'data-testid': 'predictions-empty' }, 'No prediction shares. Winning shares pay 1 USDC each.'))
+    head.append(h('span', { class: 'muted' }, String(ps.length)))
+    list.replaceChildren(...ps.map((p) => h('div', { class: 'pos', 'data-testid': 'prediction-row', 'data-coin': p.coin },
+      h('div', { class: 'coin-main' },
+        h('div', { class: 'coin-top' }, h('b', null, p.title ?? `Market ${p.outcome}`), h('span', { class: 'tag long' }, p.sideName ?? `Side ${p.side}`)),
+        h('div', { class: 'coin-sub' }, `${p.shares.toLocaleString('en-US')} shares${p.avgPx === null ? '' : ` · paid ${(p.avgPx * 100).toFixed(1).replace(/\.0$/, '')}¢`} · ${p.payout === 'scalar' ? 'pays at most' : 'if it wins'} ${usd(p.payoutIfWin)}`)),
+      h('div', { class: 'coin-right' }, h('div', { class: 'coin-usd' }, usd(p.value)), h('div', { class: 'muted small' }, 'now')))))
+  }, () => list.replaceChildren(h('div', { class: 'empty-line' }, 'Predictions are not available right now.')))
 }
 
 /** "Find my accounts": one-time accounts of this seed that hold funds (another install, a lost store) */

@@ -3,7 +3,8 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import type { SwapLimit } from '@sotto/client'
 import { toWire } from '../src/shared/json'
-import { costRows, limitFromWire, limitToWire, upTo } from '../src/shared/swapLimit'
+import { costRows, limitFromWire, limitToWire, quoteNoFeeFunds, upTo } from '../src/shared/swapLimit'
+import { noFeeFunds } from '@sotto/wallet-core/connect'
 
 const WHYPE = '0x5555555555555555555555555555555555555555'
 const limits: SwapLimit[] = [
@@ -39,4 +40,23 @@ test('the Swap page says what leaves, the fee it can cost and how many transacti
   assert.deepEqual(costRows({ spent: '30000000', limit: { ...wire, merges: 0 } }, usdc), [['Leaves your private balance', 'up to 30 USDC'], ['Network fee', 'up to 0.003601 HYPE from your private HYPE']])
   assert.deepEqual(costRows({ spent: '30000000', limit: { ...wire, fee: '0', merges: 0 } }, usdc), [['Leaves your private balance', 'up to 30 USDC']])
   assert.deepEqual([upTo(1n, 18), upTo(10n ** 18n, 18), upTo(5n, 2), upTo(0n, 6)], ['0.000001', '1', '0.05', '0'])
+})
+
+test('the popup quote says "no fee funds" before the click only when nothing can pay the relayer fee', async () => {
+  const STOCK = '0x1126a6AfA1C0b3dE7dB2cB4C6b2D3a8c9e0F1234'
+  const unpaidLimit: SwapLimit = { amountIn: 5n * 10n ** 18n, minOut: 1n, cap: { feeToken: STOCK, fee: 0n, merges: 0, cached: true } }
+  const refuse = (m: string) => async () => { throw Object.assign(new Error(m), m.includes('UNPRICEABLE') ? { code: 'RELAYER_FEE_UNPRICEABLE' } : {}) }
+  const asked: bigint[] = []
+  // a stock and no private WHYPE note at all: the fee plan refuses -> said with the price (mainnet fork 2026-12-11, R4)
+  assert.equal(await quoteNoFeeFunds({ spent: unpaidLimit.amountIn, limit: unpaidLimit }, async (x) => { asked.push(x); return refuse('[RELAYER_FEE_UNPRICEABLE] cannot bound a relayer fee in ' + STOCK)() }, noFeeFunds), true)
+  assert.deepEqual(asked, [unpaidLimit.amountIn])
+  // WHYPE only in a quick-buy ticket: the plan pays from it (no refusal) -> no warning
+  assert.equal(await quoteNoFeeFunds({ spent: unpaidLimit.amountIn, limit: unpaidLimit }, async () => ({ via: 'gas-note' }), noFeeFunds), false)
+  // a fee from a WHYPE note within the limit, or one taken in the input: never asked
+  const never = async () => { throw new Error('not asked') }
+  assert.equal(await quoteNoFeeFunds({ spent: limits[0].amountIn, limit: limits[0] }, never, noFeeFunds), false)
+  assert.equal(await quoteNoFeeFunds({ spent: unpaidLimit.amountIn + 7n, limit: unpaidLimit }, never, noFeeFunds), false)
+  assert.equal(await quoteNoFeeFunds({}, never, noFeeFunds), false)
+  // another refusal (relayer down) is not "no fee funds"
+  assert.equal(await quoteNoFeeFunds({ spent: unpaidLimit.amountIn, limit: unpaidLimit }, refuse('relayer 503'), noFeeFunds), false)
 })

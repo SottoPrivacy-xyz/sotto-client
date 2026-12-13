@@ -17,10 +17,10 @@
  * them ("Show my private balance on this site"); no request goes anywhere the existing flows do not already go.
  */
 import { formatUnits, getAddress, isAddress, parseUnits, type Address, type Hex } from 'viem'
-import { HYPEREVM_SEND_DEFAULTS, Note, assetOf, randomField, type ExactSwapOptions, type SottoKeys, type RelayOptions, type SendOptions, type SpendFingerprints, type SpendOutcome, type SwapLimit } from '@sotto/client'
+import { HYPEREVM_SEND_DEFAULTS, Note, assetOf, randomField, isOutcomeCoin, type ExactSwapOptions, type SottoKeys, type RelayOptions, type SendOptions, type SpendFingerprints, type SpendOutcome, type SwapLimit } from '@sotto/client'
 import { ERR, ProviderRpcError, rpcError } from './errors'
 import { orderRequest } from './perpsActions'
-import { PERPS_PUBLIC_NOTE, type OrderRequest } from './perps'
+import { PERPS_PUBLIC_NOTE, type OrderRequest, type OutcomeOrderRequest } from './perps'
 import { isSpotCoin } from './hlSpot'
 import { MAX_WATCHED_TOKENS, QuoteWatches, WATCH_TTL_MS, parseTag, type ActOptions, type ActionMark, type ActionTiming, type TradePath, type Watcher } from './speed'
 import { swapKind, usdOrUndefined, type DoneAction } from './actions'
@@ -78,6 +78,9 @@ export const HYPEREVM_PUBLIC_NOTE =
 /** what is public about Hyperliquid spot (the one-time account of perps) */
 export const HL_SPOT_PUBLIC_NOTE =
   'The one-time Hyperliquid account and its trades are public on Hyperliquid, and its funding visibly comes from the Sotto pool. It is not linked to your wallet.'
+/** what is public about outcome (prediction) trades: the same one-time account */
+export const HL_OUTCOME_PUBLIC_NOTE =
+  'The one-time Hyperliquid account, its outcome shares, orders and payouts are public on Hyperliquid, and its funding visibly comes from the Sotto pool. It is not linked to your wallet.'
 
 /** a token in a third-party site's window: address and symbol as the WALLET read them */
 export interface DappTokenView {
@@ -301,6 +304,15 @@ export interface ConnectPerps {
   spotOrder?(r: OrderRequest, account?: string): Promise<{ entry: any; coin: string; name: string }>
   /** the display name of a market ('@107' -> 'HYPE/USDC'), from the wallet's pinned market list */
   marketName?(coin: string): Promise<string | undefined>
+  /**
+   * HIP-4 outcome markets (sotto_perpsOrder on a `#…` coin; absent on older services: the capability 'hlOutcomes' is
+   * not reported and such orders are refused). Preview = every check, nothing signed; the approval shows its numbers.
+   */
+  outcomePreview?(r: OutcomeOrderRequest, account?: string): Promise<{ info: { outcome: number; title: string; fullTitle: string; payout: 'binary' | 'scalar'; venue: string | null; eventAt: number | null }; side: { name: string; coin: string }; isBuy: boolean; shares: number; price: string; refPx: number; notional: number }>
+  /** `approved.price`: the price the approval showed; the order is never priced worse than it */
+  outcomeOrder?(r: OutcomeOrderRequest, account?: string, approved?: { price: string }): Promise<{ entry: any; coin: string; name: string }>
+  /** 'title · side' of a `#…` coin from the wallet's own outcome list */
+  outcomeName?(coin: string): Promise<string | undefined>
   cancel(coin: string, oid: number): Promise<unknown>
   closePosition(coin: string, size?: number, account?: string): Promise<{ entry: any }>
   returnFunds(o: { amount: string; timing?: 'now' | 'private'; account?: string }): Promise<{ id: string; stage: string }>
@@ -464,9 +476,10 @@ export function parseTtl(v: unknown): number {
   return v
 }
 
-const COIN = /^[A-Za-z0-9:/@._-]{1,40}$/
+// '#<encoding>': one side of a HIP-4 outcome market (docs: asset ids, outcomes)
+const COIN = /^(?:[A-Za-z0-9:/@._-]{1,40}|#\d{1,12})$/
 export function parseCoin(v: unknown): string {
-  if (typeof v !== 'string' || !COIN.test(v)) invalid('coin must be a Hyperliquid market id (e.g. BTC, xyz:TSLA, @107)')
+  if (typeof v !== 'string' || !COIN.test(v)) invalid('coin must be a Hyperliquid market id (e.g. BTC, xyz:TSLA, @107, #687360)')
   return v
 }
 
@@ -490,8 +503,9 @@ function parseTokenSize(v: unknown, what: string): string {
  * (`@107`, `PURR/USDC`, hlSpot.ts isSpotCoin) is a spot order: leverage 1, no TP / SL / reduce-only; `sizeCoin` (spot
  * only) sizes it in tokens, `sizeUsd` is then the value shown in the approval.
  */
-export function parsePerpsOrder(p: Record<string, unknown>): { req: OrderRequest; sizeUsd: number; leverage: number; spot: boolean } {
+export function parsePerpsOrder(p: Record<string, unknown>): { req: OrderRequest; sizeUsd: number; leverage: number; spot: boolean; outcome?: OutcomeOrderRequest } {
   const coin = parseCoin(p.coin)
+  if (isOutcomeCoin(coin)) return parseOutcomeOrder(coin, p)
   const spot = isSpotCoin(coin)
   if (typeof p.isBuy !== 'boolean') invalid('isBuy must be a boolean')
   const sizeUsd = parseUsd(p.sizeUsd, 'sizeUsd', 1_000_000)
@@ -517,6 +531,29 @@ export function parsePerpsOrder(p: Record<string, unknown>): { req: OrderRequest
     invalid((e as Error).message)
   }
   return { req, sizeUsd, leverage: p.leverage, spot }
+}
+
+/**
+ * sotto_perpsOrder on a HIP-4 outcome coin ('#687360' = outcome 68736, side 0): like spot (leverage 1, no TP / SL /
+ * reduce-only), sized in WHOLE shares (`sizeCoin`); `sizeUsd` is the value the page shows. `limitPx` is USDC per
+ * share inside (0, 1).
+ */
+function parseOutcomeOrder(coin: string, p: Record<string, unknown>): { req: OrderRequest; sizeUsd: number; leverage: number; spot: boolean; outcome: OutcomeOrderRequest } {
+  if (typeof p.isBuy !== 'boolean') invalid('isBuy must be a boolean')
+  const sizeUsd = parseUsd(p.sizeUsd, 'sizeUsd', 1_000_000)
+  if (p.leverage !== 1) invalid('an outcome order has leverage 1')
+  if (p.marginMode !== undefined && p.marginMode !== 'cross') invalid("an outcome order has marginMode 'cross'")
+  if (p.type !== 'market' && p.type !== 'limit') invalid("type must be 'market' or 'limit'")
+  if (p.reduceOnly) invalid('reduceOnly is for perps')
+  if (parsePx(p.tp, 'tp') || parsePx(p.sl, 'sl')) invalid('tp / sl are for perps')
+  const sizeCoin = typeof p.sizeCoin === 'number' ? String(p.sizeCoin) : typeof p.sizeCoin === 'string' ? p.sizeCoin.trim() : ''
+  if (!/^\d{1,9}$/.test(sizeCoin) || !(Number(sizeCoin) >= 1)) invalid('sizeCoin must be a whole number of shares (outcome markets)')
+  const limitPx = parsePx(p.limitPx, 'limitPx')
+  if (p.type === 'limit' && !limitPx) invalid('a limit order needs limitPx')
+  if (limitPx !== undefined && !(Number(limitPx) > 0 && Number(limitPx) < 1)) invalid('limitPx of an outcome is between 0 and 1')
+  const side = p.isBuy ? 'buy' as const : 'sell' as const
+  const outcome: OutcomeOrderRequest = { coin, side, type: p.type, shares: Number(sizeCoin), ...(p.type === 'limit' ? { price: limitPx } : {}) }
+  return { req: { coin, side, type: p.type, size: sizeCoin, sizeIn: 'coin', ...(limitPx ? { price: limitPx } : {}) }, sizeUsd, leverage: 1, spot: true, outcome }
 }
 
 // ------------------------------------------------------------------ sessions
@@ -1165,6 +1202,8 @@ export class SottoConnect {
       if (p.fundingAvailability().ok) caps.push('perpsFunding')
       // spot orders on the perps one-time account (sotto_perpsOrder on a spot coin; wallets before 1.0.10 lack it)
       caps.push('hlSpot')
+      // HIP-4 outcome orders (sotto_perpsOrder on a '#…' coin) and their cancels
+      if (p.outcomeOrder && p.outcomePreview) caps.push('hlOutcomes')
     }
     const he = this.hyperEvmOrNull(net.chainId)
     if (he) {
@@ -2072,7 +2111,11 @@ export class SottoConnect {
       positions: (sum?.perps ?? []).flatMap((x: any) => x.positions ?? []),
       openOrders: sum?.openOrders ?? [],
       // the same account's spot balances (USDC included), for the site's spot panel; amounts in token units
-      spot: (sum?.spot ?? []).map((b: any) => ({ coin: String(b.coin), total: Number(b.total) || 0, hold: Number(b.hold) || 0, usdValue: Number(b.usdValue) || 0 })),
+      // outcome shares are spot balances too ('+<encoding>'); entryNtl = what was paid for them (when Hyperliquid sends it)
+      spot: (sum?.spot ?? []).map((b: any) => ({
+        coin: String(b.coin), total: Number(b.total) || 0, hold: Number(b.hold) || 0, usdValue: Number(b.usdValue) || 0,
+        ...(Number.isFinite(Number(b.entryNtl)) && b.entryNtl !== undefined ? { entryNtl: Number(b.entryNtl) } : {}),
+      })),
       fills,
       exposureUsd: sum?.exposureUsd ?? 0,
       notionalCapUsd: st.notionalCapUsd,
@@ -2159,10 +2202,11 @@ export class SottoConnect {
 
   private async perpsOrder(origin: string, p: Record<string, unknown>) {
     this.grant(origin)
-    const { req, sizeUsd, leverage, spot } = parsePerpsOrder(p)
+    const { req, sizeUsd, leverage, spot, outcome } = parsePerpsOrder(p)
     const net = await this.b.network(origin)
     const s = this.perps(net.chainId)
     const to = await this.perpsTarget(origin, p, s)
+    if (outcome) return this.outcomeOrder(origin, net, s, outcome, to)
     if (spot) return this.spotOrder(origin, net, s, req, sizeUsd, to)
     // spend = margin the order commits (reduce-only orders commit none); the $5k notional cap is the trader's own check
     const margin = req.reduceOnly ? 0 : sizeUsd / leverage
@@ -2204,6 +2248,39 @@ export class SottoConnect {
     return out
   }
 
+  /**
+   * A HIP-4 outcome order from the same one-time account. Every check runs first (outcomePreview: live USDC market of
+   * the wallet's own list, whole shares, price vs mark, $10 minimum for buys, free shares for sells); the approval names
+   * the market as the WALLET read it, never as the page says. Session spend: a buy's cost at its limit price.
+   */
+  private async outcomeOrder(origin: string, net: ConnectNetwork, s: ConnectPerps, r: OutcomeOrderRequest, to: { account?: string; rows: [string, string][] }) {
+    if (!s.outcomeOrder || !s.outcomePreview) throw rpcError(ERR.unsupportedMethod, 'Outcome markets are not available in this wallet')
+    const plan = await s.outcomePreview(r, to.account)
+    const cost = plan.shares * Number(plan.price)
+    // the exact signed price in cents (0.47123 -> 47.123¢), no rounding
+    const px = (n: number) => `${Number((n * 100).toFixed(3))}¢`
+    const scalar = plan.info.payout === 'scalar'
+    const bound = plan.isBuy ? 'at most' : 'at least'
+    const r2 = await this.authorizePerps(origin, net, plan.isBuy ? cost : 0, 'perpsOrder', 'Hyperliquid outcome order', [
+      // the question in front ('Arsenal v Chelsea: Arsenal'): bare names like 'Other' or a team repeat across markets
+      ['Market', plan.info.fullTitle],
+      ['Market no.', String(plan.info.outcome)],
+      // the same question can be listed twice with different price sources ('out' and 'fox' both list 'BTC above …')
+      ['Listed by', plan.info.venue ?? 'Hyperliquid'],
+      ['Side', `${plan.isBuy ? 'Buy' : 'Sell'} ${plan.side.name}`],
+      ['Type', r.type === 'limit' ? `Limit at ${px(Number(plan.price))} per share` : `Market (${bound} ${px(Number(plan.price))} per share)`],
+      ['Shares', `${plan.shares} (≈ ${usd2(plan.notional)})`],
+      ...(plan.isBuy
+        ? [(scalar ? ['Pays at most', `${plan.shares} USDC, by the settled value, minus Hyperliquid's settlement fee`] : ['Pays if it wins', `${plan.shares} USDC, minus Hyperliquid's settlement fee`]) as [string, string]]
+        : []),
+      ...to.rows,
+    ], `${scalar
+      ? `Each "${plan.side.name}" share pays between 0 and 1 USDC, depending on where the value settles in the market's range (see its rules).`
+      : `Each share pays 1 USDC if "${plan.side.name}" wins and nothing if it loses.`} Placed from your one-time Hyperliquid account (cap $5,000 per account). ${HL_OUTCOME_PUBLIC_NOTE}`)
+    const placed = await this.afterPerps(r2, () => s.outcomeOrder!(r, to.account, { price: plan.price }))
+    return orderResult(placed.entry)
+  }
+
   private async perpsCancel(origin: string, p: Record<string, unknown>) {
     this.grant(origin)
     const coin = parseCoin(p.coin)
@@ -2212,8 +2289,10 @@ export class SottoConnect {
     const net = await this.b.network(origin)
     const s = this.perps(net.chainId)
     const spot = isSpotCoin(coin)
-    const name = spot ? ((await s.marketName?.(coin).catch(() => undefined)) ?? coin) : coin
-    const r = await this.authorizePerps(origin, net, 0, 'perpsCancel', spot ? 'Cancel spot order' : 'Cancel perps order', [['Market', name], ['Order', String(oid)]])
+    const outcome = isOutcomeCoin(coin)
+    if (outcome && !s.outcomeOrder) throw rpcError(ERR.unsupportedMethod, 'Outcome markets are not available in this wallet')
+    const name = outcome ? ((await s.outcomeName?.(coin).catch(() => undefined)) ?? coin) : spot ? ((await s.marketName?.(coin).catch(() => undefined)) ?? coin) : coin
+    const r = await this.authorizePerps(origin, net, 0, 'perpsCancel', outcome ? 'Cancel outcome order' : spot ? 'Cancel spot order' : 'Cancel perps order', [['Market', name], ['Order', String(oid)]])
     await this.afterPerps(r, async () => {
       // Hyperliquid answers a refused cancel (already filled / cancelled, unknown oid) with a per-order error status,
       // not an HTTP error: report it instead of `true`

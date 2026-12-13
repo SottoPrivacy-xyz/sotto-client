@@ -1,0 +1,1328 @@
+{
+ "capturedAt": "2026-12-12T23:29:01.904Z",
+ "source": "POST https://api.hyperliquid.xyz/info (read-only), trimmed to these markets",
+ "outcomeMeta": {
+  "outcomes": [
+   {
+    "outcome": 68744,
+    "name": "Recurring",
+    "description": "class:priceBinary|underlying:HYPE|expiry:20261213-0600|targetPrice:59.892|period:1d",
+    "sideSpecs": [
+     {
+      "name": "Yes"
+     },
+     {
+      "name": "No"
+     }
+    ],
+    "quoteToken": "USDC"
+   },
+   {
+    "outcome": 68736,
+    "name": "Recurring",
+    "description": "class:priceBinary|underlying:BTC|expiry:20261213-0600|targetPrice:47468|period:1d",
+    "sideSpecs": [
+     {
+      "name": "Yes"
+     },
+     {
+      "name": "No"
+     }
+    ],
+    "quoteToken": "USDC"
+   },
+   {
+    "outcome": 68743,
+    "name": "Recurring",
+    "description": "class:priceBinary|underlying:SOL|expiry:20261213-0600|targetPrice:57.795|period:1d",
+    "sideSpecs": [
+     {
+      "name": "Yes"
+     },
+     {
+      "name": "No"
+     }
+    ],
+    "quoteToken": "USDC"
+   },
+   {
+    "outcome": 68741,
+    "name": "Recurring",
+    "description": "class:priceBinary|underlying:ETH|expiry:20261213-0600|targetPrice:1458|period:1d",
+    "sideSpecs": [
+     {
+      "name": "Yes"
+     },
+     {
+      "name": "No"
+     }
+    ],
+    "quoteToken": "USDC"
+   },
+   {
+    "outcome": 66099,
+    "name": "template fallback",
+    "description": "other",
+    "sideSpecs": [
+     {
+      "name": "Yes"
+     },
+     {
+      "name": "No"
+     }
+    ],
+    "quoteToken": "USDC",
+    "venue": "out",
+    "deployerFeeScale": "1.0"
+   },
+   {
+    "outcome": 66100,
+    "name": "template:sportsContestParticipant2",
+    "description": "participant:Sunderland",
+    "sideSpecs": [
+     {
+      "name": "Yes"
+     },
+     {
+      "name": "No"
+     }
+    ],
+    "quoteToken": "USDC",
+    "venue": "out",
+    "deployerFeeScale": "1.0"
+   },
+   {
+    "outcome": 66101,
+    "name": "template:sportsContestDraw2",
+    "description": "",
+    "sideSpecs": [
+     {
+      "name": "Yes"
+     },
+     {
+      "name": "No"
+     }
+    ],
+    "quoteToken": "USDC",
+    "venue": "out",
+    "deployerFeeScale": "1.0"
+   },
+   {
+    "outcome": 66063,
+    "name": "template:policyRateIncrease",
+    "description": "",
+    "sideSpecs": [
+     {
+      "name": "Yes"
+     },
+     {
+      "name": "No"
+     }
+    ],
+    "quoteToken": "USDC",
+    "venue": "out",
+    "deployerFeeScale": "1.0"
+   },
+   {
+    "outcome": 68748,
+    "name": "Recurring Named Outcome",
+    "description": "index:2",
+    "sideSpecs": [
+     {
+      "name": "Yes"
+     },
+     {
+      "name": "No"
+     }
+    ],
+    "quoteToken": "USDC"
+   },
+   {
+    "outcome": 68746,
+    "name": "Recurring Named Outcome",
+    "description": "index:0",
+    "sideSpecs": [
+     {
+      "name": "Yes"
+     },
+     {
+      "name": "No"
+     }
+    ],
+    "quoteToken": "USDC"
+   },
+   {
+    "outcome": 66062,
+    "name": "template:policyRateDecrease",
+    "description": "",
+    "sideSpecs": [
+     {
+      "name": "Yes"
+     },
+     {
+      "name": "No"
+     }
+    ],
+    "quoteToken": "USDC",
+    "venue": "out",
+    "deployerFeeScale": "1.0"
+   },
+   {
+    "outcome": 68747,
+    "name": "Recurring Named Outcome",
+    "description": "index:1",
+    "sideSpecs": [
+     {
+      "name": "Yes"
+     },
+     {
+      "name": "No"
+     }
+    ],
+    "quoteToken": "USDC"
+   },
+   {
+    "outcome": 66102,
+    "name": "template:sportsContestParticipant2",
+    "description": "participant:Nottingham Forest",
+    "sideSpecs": [
+     {
+      "name": "Yes"
+     },
+     {
+      "name": "No"
+     }
+    ],
+    "quoteToken": "USDC",
+    "venue": "out",
+    "deployerFeeScale": "1.0"
+   },
+   {
+    "outcome": 66061,
+    "name": "template:policyRateNoChange",
+    "description": "",
+    "sideSpecs": [
+     {
+      "name": "Yes"
+     },
+     {
+      "name": "No"
+     }
+    ],
+    "quoteToken": "USDC",
+    "venue": "out",
+    "deployerFeeScale": "1.0"
+   },
+   {
+    "outcome": 68745,
+    "name": "Recurring Fallback",
+    "description": "other",
+    "sideSpecs": [
+     {
+      "name": "Yes"
+     },
+     {
+      "name": "No"
+     }
+    ],
+    "quoteToken": "USDC"
+   },
+   {
+    "outcome": 66060,
+    "name": "template fallback",
+    "description": "other",
+    "sideSpecs": [
+     {
+      "name": "Yes"
+     },
+     {
+      "name": "No"
+     }
+    ],
+    "quoteToken": "USDC",
+    "venue": "out",
+    "deployerFeeScale": "1.0"
+   },
+   {
+    "outcome": 62215,
+    "name": "template:binaryPrice",
+    "description": "perp:BTC|priceDescription:the Hyperliquid BTC perp trade (weekly)|seconds:90|threshold:46000|time:20261214-0800",
+    "sideSpecs": [
+     {
+      "name": "template:Yes"
+     },
+     {
+      "name": "template:No"
+     }
+    ],
+    "quoteToken": "USDC",
+    "venue": "skew",
+    "deployerFeeScale": "1.0"
+   },
+   {
+    "outcome": 67562,
+    "name": "template:scalarPrice",
+    "description": "high:54000|low:52000|perp:BTC|priceDescription:the Hyperliquid BTC perp trade (weekly)|seconds:90|time:20261218-0800",
+    "sideSpecs": [
+     {
+      "name": "template:Long"
+     },
+     {
+      "name": "template:Short"
+     }
+    ],
+    "quoteToken": "USDC",
+    "venue": "skew",
+    "deployerFeeScale": "1.0"
+   },
+   {
+    "outcome": 64859,
+    "name": "template:sportsContestWinner",
+    "description": "competition:NFL|contestType:Match|countedPlay:the full game including overtime|officialSource:nfl.com|participantA:Washington Commanders|participantB:Houston Texans|resolutionDeadline:20270313-1800|scheduledStart:20261213-1800|season:2026/27|shortNameA:WAS|shortNameB:HOU|sport:Football|stage:Regular Season",
+    "sideSpecs": [
+     {
+      "name": "template:{shortNameA}"
+     },
+     {
+      "name": "template:{shortNameB}"
+     }
+    ],
+    "quoteToken": "USDC",
+    "venue": "out",
+    "deployerFeeScale": "1.0"
+   },
+   {
+    "outcome": 53892,
+    "name": "template:priceTouch",
+    "description": "perp:HYPE|priceDescription:HYPE-USDC perp mark|seconds:3|target:80|time:20270101-0000",
+    "sideSpecs": [
+     {
+      "name": "template:Yes"
+     },
+     {
+      "name": "template:No"
+     }
+    ],
+    "quoteToken": "USDC",
+    "venue": "out",
+    "deployerFeeScale": "1.0"
+   },
+   {
+    "outcome": 62958,
+    "name": "template:binaryPrice",
+    "description": "perp:xyz:XYZ100|priceDescription:the Hyperliquid xyz:XYZ100 perp trade|seconds:90|threshold:26460|time:20261214-2100",
+    "sideSpecs": [
+     {
+      "name": "template:Yes"
+     },
+     {
+      "name": "template:No"
+     }
+    ],
+    "quoteToken": "USDC",
+    "venue": "skew",
+    "deployerFeeScale": "1.0"
+   }
+  ],
+  "questions": [
+   {
+    "question": 840,
+    "name": "Recurring",
+    "description": "class:priceBucket|underlying:BTC|expiry:20261213-0600|priceThresholds:46518,48417|period:1d",
+    "fallbackOutcome": 68745,
+    "namedOutcomes": [
+     68746,
+     68747,
+     68748
+    ],
+    "settledNamedOutcomes": []
+   },
+   {
+    "question": 816,
+    "name": "template:policyRateDecision",
+    "description": "decisionDeadline:20270317-1900|decisionLabel:January 2027|institution:Federal Open Market Committee |officialSource:Federal Open Market Committee |policyMeasure:the upper bound of the target range for the federal funds rate|scheduledDecision:20270127-1900",
+    "fallbackOutcome": 66060,
+    "namedOutcomes": [
+     66061,
+     66062,
+     66063
+    ],
+    "settledNamedOutcomes": []
+   },
+   {
+    "question": 822,
+    "name": "template:sportsContestResult",
+    "description": "competition:English Premier League|contestType:Match|countedPlay:regulation time, 90 minutes plus stoppage time|officialSource:premierleague.com|participantA:Sunderland|participantB:Nottingham Forest|resolutionDeadline:20270313-1400|scheduledStart:20261213-1400|season:2026/27|sport:Soccer|stage:Matchday 15",
+    "fallbackOutcome": 66099,
+    "namedOutcomes": [
+     66100,
+     66101,
+     66102
+    ],
+    "settledNamedOutcomes": []
+   }
+  ],
+  "deployers": [
+   {
+    "deployer": "0x08e9c89f46dccee91bdb85c6532eb93a4c335efe",
+    "venue": "skew",
+    "subDeployers": [
+     [
+      "registerAndAssociateNamedOutcomeFromTemplate",
+      [
+       "0x1c867861e0cffb0eba07d9d94f716189c130dac6"
+      ]
+     ],
+     [
+      "registerQuestionFromTemplate",
+      [
+       "0x1c867861e0cffb0eba07d9d94f716189c130dac6"
+      ]
+     ],
+     [
+      "registerStandaloneOutcomeFromTemplate",
+      [
+       "0x1c867861e0cffb0eba07d9d94f716189c130dac6"
+      ]
+     ],
+     [
+      "settleOutcome",
+      [
+       "0x1c867861e0cffb0eba07d9d94f716189c130dac6"
+      ]
+     ],
+     [
+      "settleQuestion",
+      [
+       "0x1c867861e0cffb0eba07d9d94f716189c130dac6"
+      ]
+     ]
+    ]
+   }
+  ],
+  "feeScale": "1.0"
+ },
+ "outcomeTemplates": [
+  {
+   "id": "binaryPrice",
+   "role": {
+    "standaloneOutcome": {
+     "sideNames": [
+      "Yes",
+      "No"
+     ]
+    }
+   },
+   "name": "{perp} above {threshold} at {time}?",
+   "description": "The market resolves to Yes if the {perp} price is above {threshold} at {time}, and otherwise resolves to No. Settlement is according to the {seconds}-second TWAP of {priceDescription} price ending at {time}. If {perp} is delisted before this market settles, settlement is instead according to the {perp} settlement price at delisting. metadata=category:price|subCategory:N/A|semanticRestriction:This market must refer to the price of a Hyperliquid perp.",
+   "keywords": [
+    [
+     "perp",
+     "hlPerp"
+    ],
+    [
+     "priceDescription",
+     "string"
+    ],
+    [
+     "seconds",
+     "uInt"
+    ],
+    [
+     "threshold",
+     "uDecimal"
+    ],
+    [
+     "time",
+     "dateTime"
+    ]
+   ]
+  },
+  {
+   "id": "policyRateDecision",
+   "role": "question",
+   "name": "{institution} {decisionLabel} rate decision",
+   "description": "This market has three possible results: No change, Decrease, or Increase. Exactly one corresponding named outcome resolves to Yes; the other two and the protocol-created fallback resolve to No. It covers the {decisionLabel} {institution} decision concerning {policyMeasure}, scheduled for {scheduledDecision} UTC (the \"Decision\"). The Decision Value is the numeric value of {policyMeasure} announced by {officialSource}. The Prior Value is the value of that same measure in effect immediately before the Decision. No change resolves to Yes if the Decision Value equals the Prior Value. Decrease resolves to Yes if the Decision Value is lower. Increase resolves to Yes if the Decision Value is higher. If the Decision is rescheduled, the rescheduled decision applies if {officialSource} publishes it by {decisionDeadline} UTC. If the Decision is canceled or postponed without a replacement decision, or no official Decision Value is published by {decisionDeadline} UTC, No change resolves to Yes. Policy changes outside the scheduled Decision are ignored except when establishing the Prior Value. If {institution} replaces {policyMeasure}, the closest official successor measure identified by {officialSource} is used. Resolution uses the initially published decision; later revisions do not change the resolution. {officialSource} is the primary resolution source; independent reputable reporting may be used if it has not published the relevant decision. No change resolves to Yes under the deadline rule above only if neither {officialSource} nor independent reputable reporting establishes a Decision Value by {decisionDeadline} UTC. metadata=category:economics|subCategory:N/A|semanticRestriction:This market must refer to a scheduled policy rate decision by an official institution.",
+   "keywords": [
+    [
+     "decisionDeadline",
+     "dateTime"
+    ],
+    [
+     "decisionLabel",
+     "string"
+    ],
+    [
+     "institution",
+     "string"
+    ],
+    [
+     "officialSource",
+     "string"
+    ],
+    [
+     "policyMeasure",
+     "string"
+    ],
+    [
+     "scheduledDecision",
+     "dateTime"
+    ]
+   ]
+  },
+  {
+   "id": "policyRateDecrease",
+   "role": {
+    "questionOutcome": {
+     "parent": "policyRateDecision"
+    }
+   },
+   "name": "Decrease",
+   "description": "This outcome resolves to Yes if the Decision Value is lower than the Prior Value under the parent question's rules.",
+   "keywords": []
+  },
+  {
+   "id": "policyRateIncrease",
+   "role": {
+    "questionOutcome": {
+     "parent": "policyRateDecision"
+    }
+   },
+   "name": "Increase",
+   "description": "This outcome resolves to Yes if the Decision Value is higher than the Prior Value under the parent question's rules.",
+   "keywords": []
+  },
+  {
+   "id": "policyRateNoChange",
+   "role": {
+    "questionOutcome": {
+     "parent": "policyRateDecision"
+    }
+   },
+   "name": "No change",
+   "description": "This outcome resolves to Yes if the Decision Value equals the Prior Value, or if the parent question's cancellation, postponement, or decision-deadline rule applies.",
+   "keywords": []
+  },
+  {
+   "id": "priceTouch",
+   "role": {
+    "standaloneOutcome": {
+     "sideNames": [
+      "Yes",
+      "No"
+     ]
+    }
+   },
+   "name": "{perp} touches {target} by {time}",
+   "description": "The market resolves to Yes if the {perp} price touches {target} at or before {time}, and otherwise resolves to No. The price counts as touched once the {seconds}-second TWAP of {priceDescription} price equals or crosses {target} at any time after this market is deployed and at or before {time}; the market can settle as soon as a touch occurs. If {perp} is delisted before this market settles, the {perp} settlement price at delisting counts as the final price for the touch determination, and the market can settle at delisting if the price has not touched {target} by then. metadata=category:price|subCategory:N/A|semanticRestriction:This market must refer to the price of a Hyperliquid perp.",
+   "keywords": [
+    [
+     "perp",
+     "hlPerp"
+    ],
+    [
+     "priceDescription",
+     "string"
+    ],
+    [
+     "seconds",
+     "uInt"
+    ],
+    [
+     "target",
+     "uDecimal"
+    ],
+    [
+     "time",
+     "dateTime"
+    ]
+   ]
+  },
+  {
+   "id": "scalarPrice",
+   "role": {
+    "standaloneOutcome": {
+     "sideNames": [
+      "Long",
+      "Short"
+     ]
+    }
+   },
+   "name": "{perp} from {low} to {high} at {time}",
+   "description": "If the {perp} price is at or above {high} at {time}, Long tokens pay out $1 each. If the price is at or below {low}, Long tokens pay out $0 each. Otherwise, Long tokens pay out $1 times (price - {low}) / ({high} - {low}) each. In each case, Short tokens pay out $1 minus the Long payout each. Settlement is according to the {seconds}-second TWAP of {priceDescription} price ending at {time}. If {perp} is delisted before this market settles, settlement is instead according to the {perp} settlement price at delisting. metadata=category:price|subCategory:N/A|semanticRestriction:This market must refer to the price of a Hyperliquid perp.",
+   "keywords": [
+    [
+     "high",
+     "uDecimal"
+    ],
+    [
+     "low",
+     "uDecimal"
+    ],
+    [
+     "perp",
+     "hlPerp"
+    ],
+    [
+     "priceDescription",
+     "string"
+    ],
+    [
+     "seconds",
+     "uInt"
+    ],
+    [
+     "time",
+     "dateTime"
+    ]
+   ]
+  },
+  {
+   "id": "sportsContestDraw2",
+   "role": {
+    "questionOutcome": {
+     "parent": "sportsContestResult"
+    }
+   },
+   "name": "Draw",
+   "description": "This outcome resolves to Yes if, under the parent question's rules, the Contest Result is a draw or the Residual Conditions apply, and otherwise resolves to No.",
+   "keywords": []
+  },
+  {
+   "id": "sportsContestParticipant2",
+   "role": {
+    "questionOutcome": {
+     "parent": "sportsContestResult"
+    }
+   },
+   "name": "{participant}",
+   "description": "This outcome resolves to Yes if {participant} is the sole winner of the Contest under the parent question's rules, and otherwise resolves to No.",
+   "keywords": [
+    [
+     "participant",
+     "string"
+    ]
+   ]
+  },
+  {
+   "id": "sportsContestResult",
+   "role": "question",
+   "name": "{competition} {stage}: {participantA} v {participantB}",
+   "description": "This {sport} market has three possible results: {participantA}, Draw, or {participantB}. Exactly one corresponding named outcome resolves to Yes; the other two and the fallback resolve to No. It covers the {contestType} between {participantA} and {participantB} in the {season} {competition} {stage}, scheduled for {scheduledStart} UTC (the \"Contest\"). The Counted Play is {countedPlay}. The Contest Result is the official record of the Counted Play. Play outside the Counted Play, including any extra time, overtime, shoot-out, or tiebreak, is disregarded, and a winner decided by such play is not the winner of the Counted Play, even if any source treats it as part of the Contest. A participant is the sole winner if the Contest Result names it the sole winner of the Counted Play or, where it names none, if it has the better score or placing under the Contest rules when the Counted Play ends. The Contest Result is a draw if it records a draw, tie, or co-winners, or names no winner of the Counted Play with the scores level when it ends. {participantA} or {participantB} resolves to Yes if that participant is the sole winner; Draw resolves to Yes if the Contest Result is a draw. Draw also resolves to Yes if the Contest Result records a no contest or no winner, names an unlisted winner, or is not established by {resolutionDeadline} UTC (the \"Residual Conditions\"). A result that {officialSource} records for the Contest by administrative or rules-based decision, including but not limited to a decision following abandonment, walkover, forfeit, disqualification, or retirement, is the Contest Result if the Counted Play was not completed; a completed Counted Play is resolved on its record alone. A postponed, suspended, or rescheduled Contest, or one replayed because the Counted Play was not completed, between the same participants in the same {competition} {stage} remains the Contest. A result or status is established when {officialSource} publishes it or, failing that by {resolutionDeadline} UTC, when a clear consensus of independent reputable reporting available by that deadline supports it; otherwise it is not established. The Contest Result is fixed as {officialSource}'s record stands one hour after {officialSource} first publishes on any official channel that the Counted Play is complete, including by recording play beyond it, or that a result has been recorded by decision, or at {resolutionDeadline} UTC if earlier or if it rests on reporting; later appeals, corrections, reversals, or reassignments do not change it. This market is not sponsored by, endorsed by, or affiliated with {officialSource} or any competition, league, governing body, organizer, team, club, participant, or other person or entity referenced in this market. All names and trademarks are the property of the respective rights holders and are descriptive only. metadata=category:sports|subCategory:{sport}|semanticRestriction:This market must refer to a single scheduled sports contest.",
+   "keywords": [
+    [
+     "competition",
+     "string"
+    ],
+    [
+     "contestType",
+     "string"
+    ],
+    [
+     "countedPlay",
+     "string"
+    ],
+    [
+     "officialSource",
+     "string"
+    ],
+    [
+     "participantA",
+     "string"
+    ],
+    [
+     "participantB",
+     "string"
+    ],
+    [
+     "resolutionDeadline",
+     "dateTime"
+    ],
+    [
+     "scheduledStart",
+     "dateTime"
+    ],
+    [
+     "season",
+     "string"
+    ],
+    [
+     "sport",
+     "string"
+    ],
+    [
+     "stage",
+     "string"
+    ]
+   ]
+  },
+  {
+   "id": "sportsContestWinner",
+   "role": {
+    "standaloneOutcome": {
+     "sideNames": [
+      "{shortNameA}",
+      "{shortNameB}"
+     ]
+    }
+   },
+   "name": "{competition} {stage}: {participantA} v {participantB}",
+   "description": "This {sport} market has two sides, {shortNameA} for {participantA} and {shortNameB} for {participantB}. It covers the {contestType} between {participantA} and {participantB} in the {season} {competition} {stage}, scheduled for {scheduledStart} UTC (the \"Contest\"). The Counted Play is {countedPlay}. The Contest Result is the official record of the Counted Play. Play outside the Counted Play, including any extra time, overtime, shoot-out, or tiebreak, is disregarded, and a winner decided by such play is not the winner of the Counted Play, even if any source treats it as part of the Contest. A participant is the sole winner if the Contest Result names it the sole winner of the Counted Play or, where it names none, if it has the better score or placing under the Contest rules when the Counted Play ends. The Contest Result is a draw if it records a draw, tie, or co-winners, or names no winner of the Counted Play with the scores level when it ends. The market resolves to {shortNameA} if {participantA} is the sole winner, and resolves to {shortNameB} if {participantB} is the sole winner. The market resolves to 0.5 if the Contest Result is a draw, records a no contest or no winner, names an unlisted winner, or is not established by {resolutionDeadline} UTC. A result that {officialSource} records for the Contest by administrative or rules-based decision, including but not limited to a decision following abandonment, walkover, forfeit, disqualification, or retirement, is the Contest Result if the Counted Play was not completed; a completed Counted Play is resolved on its record alone. A postponed, suspended, or rescheduled Contest, or one replayed because the Counted Play was not completed, between the same participants in the same {competition} {stage} remains the Contest, subject to the same rules and deadline. A result or status is established when {officialSource} publishes it or, failing that by {resolutionDeadline} UTC, when a clear consensus of independent reputable reporting available by that deadline supports it; otherwise it is not established. The Contest Result is fixed as {officialSource}'s record stands one hour after {officialSource} first publishes on any official channel that the Counted Play is complete, including by recording play beyond it, or that a result has been recorded by decision, or at {resolutionDeadline} UTC if earlier or if it rests on reporting; later appeals, corrections, reversals, or reassignments do not change it. This market is not sponsored by, endorsed by, or affiliated with {officialSource} or any competition, league, governing body, organizer, team, club, participant, or other person or entity referenced in this market. All names and trademarks are the property of the respective rights holders and are descriptive only. metadata=category:sports|subCategory:{sport}|semanticRestriction:This market must refer to a single scheduled sports contest.",
+   "keywords": [
+    [
+     "competition",
+     "string"
+    ],
+    [
+     "contestType",
+     "string"
+    ],
+    [
+     "countedPlay",
+     "string"
+    ],
+    [
+     "officialSource",
+     "string"
+    ],
+    [
+     "participantA",
+     "string"
+    ],
+    [
+     "participantB",
+     "string"
+    ],
+    [
+     "resolutionDeadline",
+     "dateTime"
+    ],
+    [
+     "scheduledStart",
+     "dateTime"
+    ],
+    [
+     "season",
+     "string"
+    ],
+    [
+     "shortNameA",
+     "shortString"
+    ],
+    [
+     "shortNameB",
+     "shortString"
+    ],
+    [
+     "sport",
+     "string"
+    ],
+    [
+     "stage",
+     "string"
+    ]
+   ]
+  }
+ ],
+ "allMids": {
+  "#538920": "0.107845",
+  "#538921": "0.892155",
+  "#622150": "0.8405",
+  "#622151": "0.1595",
+  "#629580": "0.465645",
+  "#629581": "0.534355",
+  "#648590": "0.40006",
+  "#648591": "0.59994",
+  "#660600": "0.5",
+  "#660601": "0.5",
+  "#660610": "0.234955",
+  "#660611": "0.765045",
+  "#660620": "0.008735",
+  "#660621": "0.991265",
+  "#660630": "0.759785",
+  "#660631": "0.240215",
+  "#660990": "0.5",
+  "#660991": "0.5",
+  "#661000": "0.24442",
+  "#661001": "0.75558",
+  "#661010": "0.30511",
+  "#661011": "0.69489",
+  "#661020": "0.44914",
+  "#661021": "0.55086",
+  "#675620": "0.5",
+  "#675621": "0.5",
+  "#687360": "0.51001",
+  "#687361": "0.48999",
+  "#687410": "0.421095",
+  "#687411": "0.578905",
+  "#687430": "0.162385",
+  "#687431": "0.837615",
+  "#687440": "0.26972",
+  "#687441": "0.73028",
+  "#687450": "0.5",
+  "#687451": "0.5",
+  "#687460": "0.5",
+  "#687461": "0.5",
+  "#687470": "0.74987",
+  "#687471": "0.25013",
+  "#687480": "0.5",
+  "#687481": "0.5"
+ },
+ "outcomeCtxs": [
+  {
+   "prevDayPx": "0.52071",
+   "dayNtlVlm": "2599.67308",
+   "markPx": "0.167455",
+   "midPx": "0.162385",
+   "circulatingSupply": "6020.0",
+   "coin": "#687430",
+   "totalSupply": "184467440737095.53125",
+   "dayBaseVlm": "6112.0"
+  },
+  {
+   "prevDayPx": "0.47929",
+   "dayNtlVlm": "3512.32692",
+   "markPx": "0.832545",
+   "midPx": "0.837615",
+   "circulatingSupply": "6020.0",
+   "coin": "#687431",
+   "totalSupply": "184467440737095.53125",
+   "dayBaseVlm": "6112.0"
+  },
+  {
+   "prevDayPx": "0.39985",
+   "dayNtlVlm": "182808.63533",
+   "markPx": "0.40008",
+   "midPx": "0.40006",
+   "circulatingSupply": "5869.0",
+   "coin": "#648590",
+   "totalSupply": "184467440737095.53125",
+   "dayBaseVlm": "457278.0"
+  },
+  {
+   "prevDayPx": "0.60015",
+   "dayNtlVlm": "274469.3646699999",
+   "markPx": "0.59992",
+   "midPx": "0.59994",
+   "circulatingSupply": "5869.0",
+   "coin": "#648591",
+   "totalSupply": "184467440737095.53125",
+   "dayBaseVlm": "457278.0"
+  },
+  {
+   "prevDayPx": "0.52839",
+   "dayNtlVlm": "428.13079",
+   "markPx": "0.26187",
+   "midPx": "0.26972",
+   "circulatingSupply": "411.0",
+   "coin": "#687440",
+   "totalSupply": "184467440737095.53125",
+   "dayBaseVlm": "1056.0"
+  },
+  {
+   "prevDayPx": "0.47161",
+   "dayNtlVlm": "627.86921",
+   "markPx": "0.73813",
+   "midPx": "0.73028",
+   "circulatingSupply": "411.0",
+   "coin": "#687441",
+   "totalSupply": "184467440737095.53125",
+   "dayBaseVlm": "1056.0"
+  },
+  {
+   "prevDayPx": "0.0",
+   "dayNtlVlm": "0.0",
+   "markPx": "0.5",
+   "midPx": null,
+   "circulatingSupply": "0.0",
+   "coin": "#687450",
+   "totalSupply": "184467440737095.53125",
+   "dayBaseVlm": "0.0"
+  },
+  {
+   "prevDayPx": "0.0",
+   "dayNtlVlm": "0.0",
+   "markPx": "0.5",
+   "midPx": null,
+   "circulatingSupply": "0.0",
+   "coin": "#687451",
+   "totalSupply": "184467440737095.53125",
+   "dayBaseVlm": "0.0"
+  },
+  {
+   "prevDayPx": "0.0",
+   "dayNtlVlm": "0.0",
+   "markPx": "0.5",
+   "midPx": "0.5",
+   "circulatingSupply": "0.0",
+   "coin": "#675620",
+   "totalSupply": "184467440737095.53125",
+   "dayBaseVlm": "0.0"
+  },
+  {
+   "prevDayPx": "0.0",
+   "dayNtlVlm": "0.0",
+   "markPx": "0.5",
+   "midPx": "0.5",
+   "circulatingSupply": "0.0",
+   "coin": "#675621",
+   "totalSupply": "184467440737095.53125",
+   "dayBaseVlm": "0.0"
+  },
+  {
+   "prevDayPx": "0.0",
+   "dayNtlVlm": "0.0",
+   "markPx": "0.5",
+   "midPx": "0.46962",
+   "circulatingSupply": "0.0",
+   "coin": "#629580",
+   "totalSupply": "184467440737095.53125",
+   "dayBaseVlm": "0.0"
+  },
+  {
+   "prevDayPx": "0.0",
+   "dayNtlVlm": "0.0",
+   "markPx": "0.5",
+   "midPx": "0.53038",
+   "circulatingSupply": "0.0",
+   "coin": "#629581",
+   "totalSupply": "184467440737095.53125",
+   "dayBaseVlm": "0.0"
+  },
+  {
+   "prevDayPx": "0.0",
+   "dayNtlVlm": "0.0",
+   "markPx": "0.809",
+   "midPx": "0.8405",
+   "circulatingSupply": "0.0",
+   "coin": "#622150",
+   "totalSupply": "184467440737095.53125",
+   "dayBaseVlm": "0.0"
+  },
+  {
+   "prevDayPx": "0.0",
+   "dayNtlVlm": "0.0",
+   "markPx": "0.191",
+   "midPx": "0.1595",
+   "circulatingSupply": "0.0",
+   "coin": "#622151",
+   "totalSupply": "184467440737095.53125",
+   "dayBaseVlm": "0.0"
+  },
+  {
+   "prevDayPx": "0.0",
+   "dayNtlVlm": "0.0",
+   "markPx": "0.5",
+   "midPx": null,
+   "circulatingSupply": "520.0",
+   "coin": "#660600",
+   "totalSupply": "184467440737095.53125",
+   "dayBaseVlm": "0.0"
+  },
+  {
+   "prevDayPx": "0.0",
+   "dayNtlVlm": "0.0",
+   "markPx": "0.5",
+   "midPx": null,
+   "circulatingSupply": "0.0",
+   "coin": "#660601",
+   "totalSupply": "184467440737095.53125",
+   "dayBaseVlm": "0.0"
+  },
+  {
+   "prevDayPx": "0.25686",
+   "dayNtlVlm": "202.63637",
+   "markPx": "0.223275",
+   "midPx": "0.234955",
+   "circulatingSupply": "561.0",
+   "coin": "#660610",
+   "totalSupply": "184467440737095.53125",
+   "dayBaseVlm": "861.0"
+  },
+  {
+   "prevDayPx": "0.74314",
+   "dayNtlVlm": "658.36363",
+   "markPx": "0.776725",
+   "midPx": "0.765045",
+   "circulatingSupply": "41.0",
+   "coin": "#660611",
+   "totalSupply": "184467440737095.53125",
+   "dayBaseVlm": "861.0"
+  },
+  {
+   "prevDayPx": "0.00601",
+   "dayNtlVlm": "2.15735",
+   "markPx": "0.008735",
+   "midPx": "0.008735",
+   "circulatingSupply": "689.0",
+   "coin": "#660620",
+   "totalSupply": "184467440737095.53125",
+   "dayBaseVlm": "338.0"
+  },
+  {
+   "prevDayPx": "0.99399",
+   "dayNtlVlm": "335.84265",
+   "markPx": "0.991265",
+   "midPx": "0.991265",
+   "circulatingSupply": "169.0",
+   "coin": "#660621",
+   "totalSupply": "184467440737095.53125",
+   "dayBaseVlm": "338.0"
+  },
+  {
+   "prevDayPx": "0.70263",
+   "dayNtlVlm": "2377.45423",
+   "markPx": "0.7653",
+   "midPx": "0.759785",
+   "circulatingSupply": "1140.0",
+   "coin": "#660630",
+   "totalSupply": "184467440737095.53125",
+   "dayBaseVlm": "3155.0"
+  },
+  {
+   "prevDayPx": "0.29737",
+   "dayNtlVlm": "777.54577",
+   "markPx": "0.2347",
+   "midPx": "0.240215",
+   "circulatingSupply": "620.0",
+   "coin": "#660631",
+   "totalSupply": "184467440737095.53125",
+   "dayBaseVlm": "3155.0"
+  },
+  {
+   "prevDayPx": "0.14411",
+   "dayNtlVlm": "2004.33238",
+   "markPx": "0.10915",
+   "midPx": "0.107845",
+   "circulatingSupply": "14533.0",
+   "coin": "#538920",
+   "totalSupply": "184467440737095.53125",
+   "dayBaseVlm": "14791.0"
+  },
+  {
+   "prevDayPx": "0.85589",
+   "dayNtlVlm": "12786.66762",
+   "markPx": "0.89085",
+   "midPx": "0.892155",
+   "circulatingSupply": "14533.0",
+   "coin": "#538921",
+   "totalSupply": "184467440737095.53125",
+   "dayBaseVlm": "14791.0"
+  },
+  {
+   "prevDayPx": "0.00078",
+   "dayNtlVlm": "0.0117",
+   "markPx": "0.50009",
+   "midPx": "0.5",
+   "circulatingSupply": "15.0",
+   "coin": "#687460",
+   "totalSupply": "184467440737095.53125",
+   "dayBaseVlm": "15.0"
+  },
+  {
+   "prevDayPx": "0.99922",
+   "dayNtlVlm": "14.9883",
+   "markPx": "0.49991",
+   "midPx": "0.5",
+   "circulatingSupply": "15.0",
+   "coin": "#687461",
+   "totalSupply": "184467440737095.53125",
+   "dayBaseVlm": "15.0"
+  },
+  {
+   "prevDayPx": "0.0",
+   "dayNtlVlm": "0.0",
+   "markPx": "0.5",
+   "midPx": null,
+   "circulatingSupply": "2545.0",
+   "coin": "#660990",
+   "totalSupply": "184467440737095.53125",
+   "dayBaseVlm": "0.0"
+  },
+  {
+   "prevDayPx": "0.0",
+   "dayNtlVlm": "0.0",
+   "markPx": "0.5",
+   "midPx": null,
+   "circulatingSupply": "0.0",
+   "coin": "#660991",
+   "totalSupply": "184467440737095.53125",
+   "dayBaseVlm": "0.0"
+  },
+  {
+   "prevDayPx": "0.24954",
+   "dayNtlVlm": "66789.54718",
+   "markPx": "0.24442",
+   "midPx": "0.24442",
+   "circulatingSupply": "3314.0",
+   "coin": "#661000",
+   "totalSupply": "184467440737095.53125",
+   "dayBaseVlm": "269806.0"
+  },
+  {
+   "prevDayPx": "0.75046",
+   "dayNtlVlm": "203016.45282",
+   "markPx": "0.75558",
+   "midPx": "0.75558",
+   "circulatingSupply": "769.0",
+   "coin": "#661001",
+   "totalSupply": "184467440737095.53125",
+   "dayBaseVlm": "269806.0"
+  },
+  {
+   "prevDayPx": "0.29988",
+   "dayNtlVlm": "57315.40967",
+   "markPx": "0.30502",
+   "midPx": "0.3051",
+   "circulatingSupply": "3521.0",
+   "coin": "#661010",
+   "totalSupply": "184467440737095.53125",
+   "dayBaseVlm": "190708.0"
+  },
+  {
+   "prevDayPx": "0.70012",
+   "dayNtlVlm": "133392.5903299999",
+   "markPx": "0.69498",
+   "midPx": "0.6949",
+   "circulatingSupply": "976.0",
+   "coin": "#661011",
+   "totalSupply": "184467440737095.53125",
+   "dayBaseVlm": "190708.0"
+  },
+  {
+   "prevDayPx": "0.45046",
+   "dayNtlVlm": "58984.06804",
+   "markPx": "0.44935",
+   "midPx": "0.44914",
+   "circulatingSupply": "5403.0",
+   "coin": "#661020",
+   "totalSupply": "184467440737095.53125",
+   "dayBaseVlm": "130603.0"
+  },
+  {
+   "prevDayPx": "0.54954",
+   "dayNtlVlm": "71618.93196",
+   "markPx": "0.55065",
+   "midPx": "0.55086",
+   "circulatingSupply": "2858.0",
+   "coin": "#661021",
+   "totalSupply": "184467440737095.53125",
+   "dayBaseVlm": "130603.0"
+  },
+  {
+   "prevDayPx": "0.4884",
+   "dayNtlVlm": "45559.79308",
+   "markPx": "0.51001",
+   "midPx": "0.51001",
+   "circulatingSupply": "68262.0",
+   "coin": "#687360",
+   "totalSupply": "184467440737095.53125",
+   "dayBaseVlm": "71090.0"
+  },
+  {
+   "prevDayPx": "0.5116",
+   "dayNtlVlm": "25530.20692",
+   "markPx": "0.48999",
+   "midPx": "0.48999",
+   "circulatingSupply": "68262.0",
+   "coin": "#687361",
+   "totalSupply": "184467440737095.53125",
+   "dayBaseVlm": "71090.0"
+  },
+  {
+   "prevDayPx": "0.5039",
+   "dayNtlVlm": "1076.00634",
+   "markPx": "0.41769",
+   "midPx": "0.421095",
+   "circulatingSupply": "1436.0",
+   "coin": "#687410",
+   "totalSupply": "184467440737095.53125",
+   "dayBaseVlm": "1646.0"
+  },
+  {
+   "prevDayPx": "0.4961",
+   "dayNtlVlm": "569.99366",
+   "markPx": "0.58231",
+   "midPx": "0.578905",
+   "circulatingSupply": "1436.0",
+   "coin": "#687411",
+   "totalSupply": "184467440737095.53125",
+   "dayBaseVlm": "1646.0"
+  },
+  {
+   "prevDayPx": "0.99874",
+   "dayNtlVlm": "5.99244",
+   "markPx": "0.74937",
+   "midPx": "0.74987",
+   "circulatingSupply": "6.0",
+   "coin": "#687470",
+   "totalSupply": "184467440737095.53125",
+   "dayBaseVlm": "6.0"
+  },
+  {
+   "prevDayPx": "0.00126",
+   "dayNtlVlm": "0.00756",
+   "markPx": "0.25063",
+   "midPx": "0.25013",
+   "circulatingSupply": "6.0",
+   "coin": "#687471",
+   "totalSupply": "184467440737095.53125",
+   "dayBaseVlm": "6.0"
+  },
+  {
+   "prevDayPx": "0.99922",
+   "dayNtlVlm": "8.99298",
+   "markPx": "0.50001",
+   "midPx": "0.5",
+   "circulatingSupply": "9.0",
+   "coin": "#687480",
+   "totalSupply": "184467440737095.53125",
+   "dayBaseVlm": "9.0"
+  },
+  {
+   "prevDayPx": "0.00078",
+   "dayNtlVlm": "0.00702",
+   "markPx": "0.49999",
+   "midPx": "0.5",
+   "circulatingSupply": "9.0",
+   "coin": "#687481",
+   "totalSupply": "184467440737095.53125",
+   "dayBaseVlm": "9.0"
+  }
+ ],
+ "l2Book": {
+  "coin": "#687360",
+  "time": 1797118150886,
+  "levels": [
+   [
+    {
+     "px": "0.52",
+     "sz": "131.0",
+     "n": 2
+    },
+    {
+     "px": "0.517",
+     "sz": "12.0",
+     "n": 1
+    },
+    {
+     "px": "0.51308",
+     "sz": "21.0",
+     "n": 1
+    },
+    {
+     "px": "0.51052",
+     "sz": "2266.0",
+     "n": 1
+    },
+    {
+     "px": "0.51001",
+     "sz": "1000.0",
+     "n": 1
+    },
+    {
+     "px": "0.51",
+     "sz": "50.0",
+     "n": 1
+    }
+   ],
+   [
+    {
+     "px": "0.53625",
+     "sz": "996.0",
+     "n": 1
+    },
+    {
+     "px": "0.53942",
+     "sz": "1266.0",
+     "n": 1
+    },
+    {
+     "px": "0.53963",
+     "sz": "1000.0",
+     "n": 1
+    },
+    {
+     "px": "0.54571",
+     "sz": "100.0",
+     "n": 1
+    },
+    {
+     "px": "0.55",
+     "sz": "50.0",
+     "n": 1
+    },
+    {
+     "px": "0.55616",
+     "sz": "139.0",
+     "n": 1
+    }
+   ]
+  ]
+ },
+ "settledOutcome": {
+  "95": {
+   "spec": {
+    "outcome": 95,
+    "name": "Recurring",
+    "description": "class:priceBinary|underlying:BTC|expiry:20260526-0600|targetPrice:77363|period:1d",
+    "sideSpecs": [
+     {
+      "name": "Yes"
+     },
+     {
+      "name": "No"
+     }
+    ],
+    "quoteToken": "USDC"
+   },
+   "settleFraction": "0.0",
+   "details": "price:76876.9"
+  },
+  "102": {
+   "spec": {
+    "outcome": 102,
+    "name": "Exactly 4.3%",
+    "description": "This outcome resolves to Yes if the one-decimal BLS CPI year-over-year value for May 2026 is exactly 4.3%.",
+    "sideSpecs": [
+     {
+      "name": "Yes"
+     },
+     {
+      "name": "No"
+     }
+    ],
+    "quoteToken": "USDC"
+   },
+   "settleFraction": "0.0",
+   "details": "The BLS reported the one-decimal CPI year-over-year value for May 2026 as 4.2%, which is not exactly 4.3%.",
+   "question": {
+    "question": {
+     "settled": 19
+    },
+    "name": "May CPI year-over-year",
+    "description": "The question resolves by assigning Yes to exactly one of Below 4.3%, Exactly 4.3%, or Above 4.3% based on the Bureau of Labor Statistics Consumer Price Index news release for May 2026, currently scheduled for June 10, 2026 at 8:30 AM ET. The relevant value is the non-seasonally adjusted all items Consumer Price Index for All Urban Consumers (CPI-U) percent change over the 12 months ending May 2026, as reported to one decimal place in the official monthly CPI news release. If BLS has not published the May 2026 all items CPI-U figure by July 15, 2026, or if BLS announces that it will not publish the May 2026 all items CPI-U figure, the question instead resolves to the most recently published month's non-seasonally adjusted all items CPI-U 12-month percent change available at that time. If the May 2026 release occurs on a date other than the scheduled date, the rescheduled release is still used for resolution, provided the figure is published by July 15, 2026. Resolution uses the initial published value, not subsequent revisions."
+   }
+  },
+  "68700": {
+   "spec": {
+    "outcome": 68700,
+    "name": "template:binaryPriceExternal",
+    "description": "feed:https://data.chain.link/streams/btc-usd-twap-60s-streams|instrument:BTC/USD|priceDescription:BTC/USD (5-minute round; fixed early target)|seconds:60|shortName:BTC|threshold:47581.28|time:20261212-0510",
+    "sideSpecs": [
+     {
+      "name": "template:Yes"
+     },
+     {
+      "name": "template:No"
+     }
+    ],
+    "quoteToken": "USDC",
+    "venue": "fox"
+   },
+   "settleFraction": "1.0",
+   "details": "template"
+  },
+  "68736": null
+ }
+}

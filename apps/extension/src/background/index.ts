@@ -24,20 +24,20 @@ import { BUILTIN_NETWORKS, DEFAULT_CHAIN_ID, type NetworkConfig } from '../share
 import { PORT_PROVIDER, PORT_UI, STORE } from '../shared/constants'
 import { toRpcError } from '../shared/errors'
 import { toWire } from '../shared/json'
-import { limitFromWire, limitToWire } from '../shared/swapLimit'
+import { limitFromWire, limitToWire, quoteNoFeeFunds } from '../shared/swapLimit'
 import { BRAND } from '../brand'
-import { decodePaymentLink, encodePaymentLink, SottoKeys, Note, buildVaultTree, buildVaultTransaction, assetOf, chromeStorageStore, EncryptedStore, bridgeAbi, priorityProver, type HonkProof, type VaultProverLike } from '@sotto/client'
+import { decodePaymentLink, encodePaymentLink, SottoKeys, Note, buildVaultTree, buildVaultTransaction, assetOf, chromeStorageStore, EncryptedStore, bridgeAbi, priorityProver, waitReceipt, type HonkProof, type VaultProverLike } from '@sotto/client'
 
 declare const __DEV__: boolean
 /** the rewards tasks (build.ts `--rewards`, default off): off, ./rewards is not bundled at all */
 declare const __REWARDS__: boolean
 import { routedProver, setProver } from '../integrations/prover'
-import { InWorkerProver, OffscreenProver } from '../integrations/provers'
+import { AutoProver, InWorkerProver, OffscreenProver } from '../integrations/provers'
 import { availability, VaultWalletAdapter, type PrivateEnv } from '../integrations/privateWallet'
 import { createRelayer } from '../integrations/relayer'
 import { PerpsService, type PerpsChain } from '../integrations/perps'
 import { perpsActions } from './perpsActions'
-import { SottoConnect, isSottoMethod, type ConnectBackend, type ConnectGrants } from './connect'
+import { SottoConnect, isSottoMethod, noFeeFunds, type ConnectBackend, type ConnectGrants } from './connect'
 import { activityView, addActivity, dappBook, dappsBackend, type ActivityItem } from './dapps'
 import { DAPP_EVENTS, cleanLine } from '@sotto/wallet-core/connectDapps'
 import { connectBridge } from './connectBridge'
@@ -51,6 +51,7 @@ import { OrdersHost, type OrdersScope } from './orders'
 import { extensionRewards } from './rewards'
 import { unwrapActions } from './unwrap'
 import { contactsUi } from './contacts'
+import { fetchBoard, fetchTokenPage, searchTokens } from './onchain'
 
 const EXT_ORIGIN = new URL(chrome.runtime.getURL('')).origin
 const local = chromeLocal()
@@ -95,6 +96,14 @@ const keyring: Keyring = new Proxy({} as Keyring, {
 const phishing = new PhishingService(local)
 const inWorkerProver = new InWorkerProver()
 const offscreenProver = new OffscreenProver()
+/** "Faster (background page)": the offscreen prover with bb.js threads, the in-worker one when it fails */
+const autoProver = new AutoProver(offscreenProver, inWorkerProver)
+/**
+ * The proof mode in use: the one picked in Settings, else the default "Faster" (1.0.20: offscreen with fallback;
+ * before, wallets kept 'in-worker' without anyone choosing it, so an unpicked 'in-worker' is the old default).
+ */
+const proverMode = (): 'in-worker' | 'offscreen' => (keyring.unlocked && keyring.state.proverChosen ? keyring.state.prover : 'offscreen')
+const activeProver = () => (proverMode() === 'offscreen' ? autoProver : inWorkerProver)
 setProver(inWorkerProver)
 /**
  * What the private wallet proves with: the routed prover (in-worker or offscreen, Settings), one proof at a time with
@@ -386,9 +395,9 @@ function nameRegistriesOf(n: NetworkConfig): NameRegistries {
 }
 
 function privateWallet(n: NetworkConfig) {
-  setProver(keyring.state.prover === 'offscreen' ? offscreenProver : inWorkerProver)
+  setProver(activeProver())
   // the offscreen document loads bb.js in the background as soon as it exists; nothing to wait for here
-  if (keyring.state.prover === 'offscreen') void offscreenProver.warmup().catch(() => {})
+  if (proverMode() === 'offscreen') void autoProver.warmup().catch(() => {})
   let w = privateWallets.get(n.chainId)
   if (!w) {
     w = new VaultWalletAdapter(privateEnv(n), keyring.sottoKeys(), keyring.privateAddress(), (p) => {
@@ -458,7 +467,7 @@ function perpsChain(n: NetworkConfig): PerpsChain {
     async send(from, to, data) {
       const wallet = createWalletClient({ account: from, chain: chainOf(n), transport: http(n.rpcUrl) })
       const hash = await wallet.sendTransaction({ account: from, chain: chainOf(n), to, data })
-      const r = await c.waitForTransactionReceipt({ hash })
+      const r = await waitReceipt(c, hash)
       if (r.status !== 'success') throw new Error('the transaction reverted')
       return hash
     },
@@ -617,6 +626,15 @@ const connectBackend: ConnectBackend = {
 
 const connect = new SottoConnect(connectBackend, { officialDomains: BRAND.officialDomains, dev: __DEV__ })
 
+/** the SDK vault wallet of a network (its notes and holding proofs) */
+async function vaultOn(chainId: number) {
+  const n = network(chainId)
+  if (!n) throw new Error('unknown network')
+  const a = availability(privateEnv(n))
+  if (!a.ok) throw new Error(a.reason)
+  return { core: privateWallet(n).core, network: n }
+}
+
 // the rewards tasks (only when built in): finished actions are counted in the encrypted keyring state, the site reads
 // them with sotto_rewards, the popup's Rewards tab claims from the selected public account
 const rewards = __REWARDS__
@@ -627,6 +645,9 @@ const rewards = __REWARDS__
       tokenAddress: (n, v) => tokenAddress(n, v),
       privateBalance: async (n, token) => (await privateWallet(n).balances()).find((x) => x.token.toLowerCase() === token.toLowerCase())?.balance ?? 0n,
       takeDepositPrepared: (origin) => connect.takeDepositPrepared(origin),
+      vaultFor: async (origin) => vaultOn(await chainIdFor(origin)),
+      uiVault: async () => vaultOn(await uiChain()),
+      keepAlive,
     })
   : null
 if (rewards) Object.assign(connectBackend, rewards.connectExtras)
@@ -643,11 +664,17 @@ function perpsChangedSoon() {
 
 // ------------------------------------------------------------------ device settings (readable while locked)
 
-interface DeviceSettings { autoLockMinutes: number; openIn: 'popup' | 'sidepanel'; lockOnScreenLock: boolean }
-/** auto-lock minutes, popup / side panel, lock with the computer: kept with the main wallet's (non-secret) settings */
+interface DeviceSettings { autoLockMinutes: number; openIn: 'popup' | 'sidepanel'; lockOnScreenLock: boolean; tradeReady: boolean }
+/**
+ * auto-lock minutes, popup / side panel, lock with the computer, background note upkeep ("keep the balance ready for
+ * fast trades", default on): kept with the main wallet's (non-secret) settings
+ */
 async function deviceSettings(): Promise<DeviceSettings> {
   const s = { ...(await wallets.main.settings()) } as any
-  return { autoLockMinutes: Number(s.autoLockMinutes), openIn: s.openIn === 'sidepanel' ? 'sidepanel' : 'popup', lockOnScreenLock: s.lockOnScreenLock === true }
+  return {
+    autoLockMinutes: Number(s.autoLockMinutes), openIn: s.openIn === 'sidepanel' ? 'sidepanel' : 'popup', lockOnScreenLock: s.lockOnScreenLock === true,
+    tradeReady: s.tradeReady !== false,
+  }
 }
 /** "Open Sotto in: side panel" = the toolbar button opens Chrome's side panel instead of the popup */
 async function applyOpenIn() {
@@ -701,6 +728,12 @@ async function memes(n: NetworkConfig): Promise<MemeLike[]> {
   } catch {
     return c?.list ?? []
   }
+}
+/** the network's indexer (market data of the Onchain tab) */
+function indexerOf(n: NetworkConfig): string {
+  const url = privateEnv(n).indexerUrl
+  if (!url) throw new Error('Market data is not available on this network.')
+  return url
 }
 /** last private balances per private address (a sync takes seconds; Home shows the last one meanwhile) */
 const privateCache = new Map<string, { at: number; balances: BalanceIn[]; stale?: boolean }>()
@@ -920,7 +953,7 @@ const ui: Record<string, (a: any) => Promise<unknown>> = {
       network: { chainId: n.chainId, name: n.name, explorer: n.explorer, currency: n.currency, tokens: n.tokens },
       private: { ...availability(env), indexerUrl: env.indexerUrl ?? '', relayerUrl: env.relayerUrl ?? '' },
       perps: { hlProxyUrl: perpsEnv(n).hlProxyUrl ?? '', keeperUrl: perpsEnv(n).keeperUrl ?? '' },
-      prover: keyring.state.prover,
+      prover: proverMode(),
       notice: identityNotice(keyring.state as any),
     }
   },
@@ -969,6 +1002,19 @@ const ui: Record<string, (a: any) => Promise<unknown>> = {
       ...p,
       private: avail.ok ? { ok: true, syncedAt: priv?.at ?? null, syncing: !priv || (!!priv.stale && !a?.sync), error: privError } : { ok: false, reason: avail.reason },
     }
+  },
+  /**
+   * the Onchain tab (background/onchain.ts): the launch lists, a token's page and search, public market data from the
+   * indexer (the same for every visitor). Balances and trades stay here: the tab reads them with privateBalances.
+   */
+  async onchainBoard() {
+    return fetchBoard(indexerOf(network(await uiChain())!))
+  },
+  async onchainToken(a) {
+    return fetchTokenPage(indexerOf(network(await uiChain())!), String(a?.token ?? ''))
+  },
+  async onchainSearch(a) {
+    return searchTokens(indexerOf(network(await uiChain())!), String(a?.query ?? ''))
   },
   /** Swap token picker: Main / stocks / Elysium tokens / memes (+ Hyperliquid spot and stock perps for that destination) */
   async swapTokens(a) {
@@ -1268,6 +1314,32 @@ const ui: Record<string, (a: any) => Promise<unknown>> = {
     return true
   },
   /**
+   * tokens or a swap pair on screen (Onchain rows in view, a token page, a swap form with both tokens chosen): the
+   * wallet reads their independent price check in the background so a tap does not wait for it. `tokens`: the buy
+   * side (WHYPE -> token), with `sell` also token -> WHYPE; `pair`: [tokenIn, tokenOut] ('WHYPE' / 'native' = WHYPE).
+   * The reads go to the user's own RPC with the pair and fixed reference amounts only.
+   */
+  async pricesShown(a) {
+    const n = network(await uiChain())!
+    const whypeRaw = n.private?.deployment?.WHYPE
+    if (!whypeRaw || !keyring.unlocked) return false
+    const whype = getAddress(String(whypeRaw))
+    const addr = (t: unknown) => (t === 'WHYPE' || t === 'native' ? whype : typeof t === 'string' && isAddress(t) ? getAddress(t) : null)
+    const pairs: [Address, Address][] = []
+    for (const t of (Array.isArray(a?.tokens) ? a.tokens : []).slice(0, 8)) {
+      const x = addr(t)
+      if (!x || x === whype) continue
+      pairs.push([whype, x])
+      if (a?.sell) pairs.push([x, whype])
+    }
+    if (Array.isArray(a?.pair)) {
+      const [x, y] = [addr(a.pair[0]), addr(a.pair[1])]
+      if (x && y && x !== y) pairs.push([x, y])
+    }
+    if (pairs.length) privateWallet(n).watchPrices(pairs)
+    return pairs.length > 0
+  },
+  /**
    * the trade card shows `token` (every ~1.5 s while open): keep its quick buy of `buyAmount` HYPE and quick sell of
    * `sellBps` proved ahead (buyFast / sellFast use them when no ticket is ready); returns their readiness. The wallet
    * stops ~15 s after the last call (popup closed) or at quickStop.
@@ -1360,8 +1432,13 @@ const ui: Record<string, (a: any) => Promise<unknown>> = {
   async swapQuote(a) {
     const n = network(await uiChain())!
     const amount = parseUnits(String(a.amount), Number(a.decimals ?? 18))
-    const q = await keepAlive(() => privateWallet(n).quote(tokenAddress(n, a.tokenIn), tokenAddress(n, a.tokenOut), amount, { slippageBps: POPUP_SLIPPAGE_BPS, ...(a.live === true ? { shared: true } : {}) }))
-    return { ...q, limit: q.limit && limitToWire(q.limit) }
+    const pw = privateWallet(n)
+    const tin = tokenAddress(n, a.tokenIn)
+    const q = await keepAlive(() => pw.quote(tin, tokenAddress(n, a.tokenOut), amount, { slippageBps: POPUP_SLIPPAGE_BPS, ...(a.live === true ? { shared: true } : {}) }))
+    // nothing can pay the relayer fee (a token it cannot be taken in, no private WHYPE note, ticket-held ones counted):
+    // said with the price, before the click, as sotto_quote does for sites (`noFeeFunds`)
+    const unpaid = await quoteNoFeeFunds(q, (x) => pw.spendPreview(tin, 'swap', x), noFeeFunds)
+    return { ...q, limit: q.limit && limitToWire(q.limit), ...(unpaid ? { noFeeFunds: true } : {}) }
   },
   async swapPrivate(a) {
     const n = network(await uiChain())!
@@ -1515,15 +1592,19 @@ const ui: Record<string, (a: any) => Promise<unknown>> = {
   siteEndSession: async (a) => connect.sessions.end(String(a.origin)),
   async setSettings(a) {
     if (a.autoLockMinutes !== undefined) await walletSession.setAutoLock(Number(a.autoLockMinutes))
-    if (a.openIn !== undefined || a.lockOnScreenLock !== undefined) {
+    if (a.openIn !== undefined || a.lockOnScreenLock !== undefined || a.tradeReady !== undefined) {
       const d = await deviceSettings()
       await local.set(STORE.settings, {
         ...d, ...(a.openIn !== undefined ? { openIn: a.openIn === 'sidepanel' ? 'sidepanel' : 'popup' } : {}),
         ...(a.lockOnScreenLock !== undefined ? { lockOnScreenLock: a.lockOnScreenLock === true } : {}),
+        ...(a.tradeReady !== undefined ? { tradeReady: a.tradeReady === true } : {}),
       })
       await applyOpenIn()
     }
-    if (a.prover !== undefined) await keyring.update((s) => { s.prover = a.prover === 'offscreen' ? 'offscreen' : 'in-worker' })
+    if (a.prover !== undefined) {
+      await keyring.update((s) => { s.prover = a.prover === 'offscreen' ? 'offscreen' : 'in-worker'; s.proverChosen = true })
+      setProver(activeProver())
+    }
     if (a.services) {
       const chainId = await uiChain()
       const clean = (u: unknown) => {
@@ -1557,7 +1638,11 @@ const ui: Record<string, (a: any) => Promise<unknown>> = {
     await wallets.resetAll()
     return true
   },
-  proverInfo: async () => offscreenProver.info(),
+  /** the offscreen document (isolation, threads, load state) and the fallback (the last offscreen failure, if any) */
+  proverInfo: async () => ({
+    ...(await offscreenProver.info().catch((e: Error) => ({ state: 'failed', error: e?.message ?? String(e) }))),
+    mode: proverMode(), usingOffscreen: proverMode() === 'offscreen' && autoProver.usingFast, lastFallback: autoProver.lastFailure ?? null,
+  }),
   /**
    * dev builds: proves a real vault transaction (hidden transfer with a gas note) for THROWAWAY keys, fully offline,
    * through the same client path as a real send. Measures the active prover.
@@ -1597,7 +1682,7 @@ const ui: Record<string, (a: any) => Promise<unknown>> = {
         hiddenToken: r.extData.token === '0x0000000000000000000000000000000000000000',
       }
     } finally {
-      setProver(keyring.unlocked && keyring.state.prover === 'offscreen' ? offscreenProver : inWorkerProver)
+      setProver(activeProver())
     }
   },
 }
@@ -1608,13 +1693,15 @@ Object.assign(ui, contactsUi(() => keyring))
 // a private-balance change made in the popup is announced to the official site too (sotto_balancesChanged, no payload,
 // only to origins the user allowed to see the balance)
 /** what the Activity tab lists (this device only, encrypted with the wallet's state) */
+/** a token symbol the popup passed along for the Activity line (letters and digits only, short) */
+const symOf = (a: any): string | null => (typeof a?.symbol === 'string' && /^[\p{L}\p{N}$._-]{1,20}$/u.test(a.symbol) ? a.symbol : null)
 const ACTIVITY: Record<string, (a: any, r: any) => Omit<ActivityItem, 'at' | 'account' | 'status'>> = {
   shield: (a) => ({ kind: 'shield', title: 'Made private', amount: `+${a.amount}`, private: false }),
   sendPrivate: (a) => ({ kind: 'send', title: 'Sent privately', detail: `to ${String(a.to).slice(0, 12)}…`, amount: `-${a.amount}`, private: true }),
   unshield: (a) => ({ kind: 'unshield', title: 'Withdrawn to a public address', detail: `to ${String(a.to).slice(0, 6)}…${String(a.to).slice(-4)}`, amount: `-${a.amount}`, private: true }),
   swapPrivate: (a) => ({ kind: 'swap', title: 'Swapped privately', amount: `-${a.amount}`, private: true }),
-  buyFast: (a) => ({ kind: 'swap', title: 'Bought privately', amount: `-${a.amount} HYPE`, private: true }),
-  sellFast: (a) => ({ kind: 'swap', title: 'Sold privately', detail: `${Number(a.fractionBps) / 100}% of the position`, private: true }),
+  buyFast: (a) => ({ kind: 'swap', title: `Bought ${symOf(a) ?? ''} privately`.replace('  ', ' '), amount: `-${a.amount} HYPE`, private: true }),
+  sellFast: (a) => ({ kind: 'swap', title: `Sold ${symOf(a) ?? ''} privately`.replace('  ', ' '), detail: `${Number(a.fractionBps) / 100}% of the position`, private: true }),
   perpsFund: () => ({ kind: 'perpsFund', title: 'Added funds to trading', detail: 'Hyperliquid', private: true }),
   perpsOrderConfirm: (_a, r) => ({ kind: 'perpsOrder', title: `Order placed${r?.name ? `: ${r.name}` : ''}`, detail: 'Hyperliquid' }),
   perpsClose: (a) => ({ kind: 'perpsOrder', title: `Closed ${a.coin}`, detail: 'Hyperliquid' }),
@@ -1706,6 +1793,8 @@ chrome.alarms.create('phishing', { periodInMinutes: 360 })
 chrome.alarms.create('tickets', { periodInMinutes: 2 })
 // perps transfers: privately timed returns are sent, fundings / returns move through their stages (while unlocked)
 chrome.alarms.create('perps', { periodInMinutes: 1 })
+// note upkeep: keeps the private balance trade-ready (at most one merge per tick, bounded fees; Settings > Privacy)
+chrome.alarms.create('upkeep', { periodInMinutes: 3 })
 // client-side orders: wakes the worker (Chrome stops an idle one) and runs a pass; while the worker is alive each
 // engine also runs its own 5 s loop. Only while unlocked: the orders need the keys
 chrome.alarms.create('orders', { periodInMinutes: 0.5 })
@@ -1713,6 +1802,7 @@ chrome.alarms.onAlarm.addListener((a) => {
   if (a.name === 'autolock') void ready.then(() => keyring.lockIfExpired())
   if (a.name === 'phishing') void phishing.refresh().catch(() => {})
   if (a.name === 'tickets') void provisionTickets(undefined, 1)
+  if (a.name === 'upkeep') void upkeepTick()
   if (a.name === 'perps') void perpsTick()
   if (a.name === 'orders') void ordersTick()
 })
@@ -1724,6 +1814,38 @@ async function ordersTick() {
     await keepAlive(() => orders.tick())
   } catch {
     // background: the next pass retries (nothing about an order is logged)
+  }
+}
+
+let upkeeping = false
+/**
+ * Background note upkeep (SDK keepTradeReady): when the private balance of a token is split so that a trade would merge
+ * notes at the click (2-3 s per merge), one merge is made now instead, at most one per tick. The SDK's rules: never
+ * while an action runs or a trade / send screen is open, never on notes tickets or prepared transactions hold, the fee
+ * from a private HYPE note only, never dust, at most 0.02 HYPE of fees a day. Every merge is listed in Activity with
+ * its fee. Off in Settings > Privacy ("Keep my balance ready for fast trades").
+ */
+async function upkeepTick() {
+  await ready
+  if (upkeeping || provisioning || !keyring.unlocked) return
+  if (!(await deviceSettings()).tradeReady) return
+  upkeeping = true
+  try {
+    const n = network(await uiChain())
+    if (!n || !availability(privateEnv(n)).ok) return
+    const w = privateWallet(n)
+    const r = await keepAlive(() => w.keepTradeReady())
+    if (r.action !== 'merge') return
+    const sym = (await connectBackend.tokenInfo(n.chainId, r.token).catch(() => null))?.symbol ?? 'a token'
+    await logActivity({
+      kind: 'upkeep', title: 'Prepared your balance for fast trades', detail: `joined two parts of your ${sym}`,
+      amount: `fee ${formatUnits(r.fee, 18)} HYPE`, private: true, status: 'confirmed', hash: r.hash,
+    })
+    privateMoved()
+  } catch {
+    // background: the next tick tries again (nothing about the user is logged)
+  } finally {
+    upkeeping = false
   }
 }
 

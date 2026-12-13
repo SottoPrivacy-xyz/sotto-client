@@ -35,7 +35,7 @@ syncTheme()
 const inPanel = document.body.classList.contains('sidepanel')
 if (route().startsWith('approve/')) document.body.classList.add('approval')
 else if (route() === 'perps') document.body.classList.add('terminal')
-else if (!inPanel && ['onboarding', 'home', 'swap', 'settings', 'perps-tab', 'orders', 'activity'].includes(route())) document.body.classList.add('wide')
+else if (!inPanel && ['onboarding', 'home', 'swap', 'settings', 'perps-tab', 'onchain', 'orders', 'activity'].includes(route())) document.body.classList.add('wide')
 
 // keeps the worker alive while this page is open (not the wallet unlocked: an open page is not use)
 const keep = chrome.runtime.connect({ name: PORT_UI })
@@ -68,7 +68,7 @@ async function render() {
   if (!s.hasVault) return r === 'onboarding' ? renderWelcome() : renderOpenOnboarding()
   if (!s.unlocked) return renderUnlock(() => render(), s.ordersPaused)
   if (r === 'perps') return renderPerpsPage(app, s)
-  const initial = r === 'swap' ? 'swap' : r === 'settings' ? 'settings' : r === 'perps-tab' ? 'perps' : r === 'orders' ? 'orders' : r === 'activity' ? 'activity' : 'home'
+  const initial = r === 'swap' ? 'swap' : r === 'settings' ? 'settings' : r === 'perps-tab' ? 'perps' : r === 'onchain' ? 'onchain' : r === 'orders' ? 'orders' : r === 'activity' ? 'activity' : 'home'
   return renderWallet(app, s, () => void render(), initial)
 }
 

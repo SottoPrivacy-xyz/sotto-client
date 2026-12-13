@@ -93,8 +93,13 @@ function settingsSub(ctx: Ctx, k: Sub) {
       }
       case 'privacy': {
         const prover = segmented([['in-worker', 'Inside the wallet'], ['offscreen', 'Faster (background page)']] as const, s.prover, (v) => void call('setSettings', { prover: v }))
+        const ready = h('input', { type: 'checkbox', checked: s.settings?.tradeReady !== false, 'data-testid': 'trade-ready' }) as HTMLInputElement
+        ready.onchange = () => void call('setSettings', { tradeReady: ready.checked }).then(() => { if (s.settings) s.settings.tradeReady = ready.checked })
         body.append(h('p', { class: 'field-label' }, 'Proof mode'), prover,
-          hint('Where the zero-knowledge proof of each private transaction is made. Both run on this device.'),
+          hint('Where the zero-knowledge proof of each private transaction is made. Both run on this device. Faster (the default) uses several processor cores in a background page of the wallet and switches to Inside the wallet by itself if that page fails.'),
+          h('p', { class: 'field-label' }, 'Trading speed'),
+          h('label', { class: 'check' }, ready, 'Keep my balance ready for fast trades'),
+          hint('When your private balance of a token is split into many small parts, a trade first has to join them, one transaction each (2–3 s per join). With this on, the wallet joins two parts at a time in the background while you are not trading: a private transfer to yourself, paid from your private HYPE, at most 0.02 HYPE a day, never for parts worth less than ten fees. Each join is listed in Activity with its fee.'),
           h('p', { class: 'field-label' }, 'What our services see'),
           hint('The indexer, relayer, Hyperliquid proxy and bridge keeper see your IP while you use them; they do not store it. Use Tor or a VPN to hide it from them too.'))
         break

@@ -451,7 +451,7 @@ test('wallet: a swap with a fresh book entry uses its routes and pre-built calld
   m.w.quotes.unwatch()
 })
 
-test('quote client: every on-chain quote read of quoteRoutes goes through quoteClient, none through the public client', async () => {
+test('quote client: every quote read of quoteRoutes goes through quoteClient; the public client sees only the price check ladder', async () => {
   const seen: string[] = []
   const quoteClient = {
     readContract: async ({ functionName }: { functionName: string }) => {
@@ -464,14 +464,17 @@ test('quote client: every on-chain quote read of quoteRoutes goes through quoteC
     call: async () => (seen.push('call'), Promise.reject(new Error('no'))),
   }
   const m = mockVault({ deployment: { launchpad: LAUNCHPAD }, options: { quoteClient } })
-  const main: string[] = []
+  const main: { fn: string; args: unknown[] }[] = []
   const orig = m.client.readContract
-  m.client.readContract = (async (a: { functionName: string }) => (main.push(a.functionName), orig(a))) as any
+  m.client.readContract = (async (a: { functionName: string; args?: unknown[] }) => (main.push({ fn: a.functionName, args: a.args ?? [] }), orig(a as any))) as any
   const routes = await m.w.quoteSwap(WHYPE, MEME, E18)
   assert.equal(routes[0].amountOut, 5n * E18)
   assert.ok(seen.includes('quoteExactIn'))
   assert.ok(seen.includes('getCode'), 'Montra launch recognition too')
-  assert.deepEqual(main, [], 'the public client saw no quote read')
+  // a quote starts the independent price check's reading early (PriceGuard.prefetch, 2026-12-11): the user's own RPC
+  // then reads the guard's fixed ladder, never the quoted amount
+  await new Promise((r) => setTimeout(r, 20))
+  for (const r of main) assert.ok(!r.args.some((x) => x === E18 || x === (E18 * 997n) / 1000n), `public read ${r.fn} without the user amount`)
 })
 
 // ------------------------------------------------------------------ prepared transactions

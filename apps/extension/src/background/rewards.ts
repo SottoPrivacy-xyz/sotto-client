@@ -10,13 +10,20 @@
  * The official site reads it with `sotto_rewards` (Sotto Connect; connected + balances shared, like the balances).
  * The popup's Rewards tab reads it and the pool's public state. CLAIMING happens on the site (owner rule 2026-12-02,
  * after a bot drained the V1 pool): the pool (`SottoRewardsV3`, like V2) pays only with the site's attestation, which
- * needs a Turnstile check in a page of sottoprivacy.xyz and deposits from the claiming address. The tab opens
+ * needs a Turnstile check in a page of sottoprivacy.xyz and this wallet's disclosure (`sotto_rewardsDisclose`, built
+ * here: proofs that it holds the station's USD amount, and the notes of its private actions, so the site can check the
+ * tasks on chain; the site shows the privacy warning before asking). The tab opens
  * /app/rewards; there the extension's account signs the claim like any browser wallet. Withdrawing a failed payout
  * (`withdrawOwed`) needs no attestation and stays here. The tab shows each station's own state (V3: each station once
  * per address; `claims(user)`, 4 = claimed in the earlier pool).
+ *
+ * "Check" (`rewardsCheck`, the popup asks after CHECK_WARNING): the same disclosure in check mode, for the selected
+ * account, sent to the official site's POST /api/rewards/check, which answers what a claim would get now (per station
+ * and per task) and never signs or remembers anything for the address. No transaction, no Turnstile.
  */
 import { createPublicClient, createWalletClient, defineChain, getAddress, http, parseUnits, zeroAddress, type Address, type Hex } from 'viem'
-import { RewardBook, REWARDS_USER_ABI, rewardsConnectMethods, stationClaimPhases, withdrawOwedCalldata, type StationClaimPhase } from '@sotto/wallet-core/rewards'
+import { RewardBook, REWARDS_USER_ABI, requestRewardCheck, rewardsConnectMethods, stationClaimPhases, withdrawOwedCalldata, type StationClaimPhase } from '@sotto/wallet-core/rewards'
+import { buildRewardDisclosure, vaultDisclosureSource } from '@sotto/wallet-core/rewardsProof'
 import { swapKind, type DoneAction } from '@sotto/wallet-core/actions'
 import type { ConnectBackend } from '@sotto/wallet-core/connect'
 import type { NetworkConfig } from '../shared/networks'
@@ -30,6 +37,9 @@ interface RewardsKeyring {
   update(fn: (s: { selected: number }) => void): Promise<void>
 }
 
+/** the SDK vault wallet as the disclosure reads it: notes, holding proofs and its local history (what each transaction was) */
+type DisclosureCore = Parameters<typeof vaultDisclosureSource>[0]
+
 export interface ExtensionRewardsDeps {
   keyring: RewardsKeyring
   /** the network the popup uses */
@@ -42,7 +52,19 @@ export interface ExtensionRewardsDeps {
   privateBalance(n: NetworkConfig, token: Address): Promise<bigint>
   /** whether the origin prepared a deposit from another wallet lately (SottoConnect.takeDepositPrepared) */
   takeDepositPrepared(origin: string): boolean
+  /** the SDK vault wallet and network an origin uses (the disclosure's notes and proofs) */
+  vaultFor(origin: string): Promise<{ core: DisclosureCore; network: NetworkConfig }>
+  /** keep the service worker alive while `fn` runs (proofs take seconds) */
+  keepAlive<T>(fn: () => Promise<T>): Promise<T>
+  /** the SDK vault wallet of the popup's network (the check's disclosure) */
+  uiVault(): Promise<{ core: DisclosureCore; network: NetworkConfig }>
+  /** the site that answers the check (tests); the official site by default */
+  checkSite?: string
+  fetchImpl?: typeof fetch
 }
+
+/** the official site: claims are made there, and it answers the check (it allows the Web Store build's pages) */
+export const CHECK_SITE = 'https://sottoprivacy.xyz'
 
 type RewardsState = { rewards?: Record<string, string> }
 
@@ -139,7 +161,16 @@ export function extensionRewards(d: ExtensionRewardsDeps) {
     /** for the Sotto Connect backend: finished actions count, sotto_rewards answers the site */
     connectExtras: {
       onAction: (_origin: string, a: DoneAction) => record(a),
-      extraMethods: rewardsConnectMethods({ book, takeDepositPrepared: d.takeDepositPrepared }),
+      extraMethods: rewardsConnectMethods({
+        book,
+        takeDepositPrepared: d.takeDepositPrepared,
+        // the claim's disclosure for the official site (rewardsProof.ts): held-funds proofs and the notes of its
+        // private actions, built here (the proofs are made in the extension; no key leaves it)
+        disclose: async (origin, o) => {
+          const { core, network } = await d.vaultFor(origin)
+          return d.keepAlive(() => buildRewardDisclosure(vaultDisclosureSource(core, network, d.usd), o))
+        },
+      }),
     } satisfies Pick<ConnectBackend, 'onAction' | 'extraMethods'>,
 
     /** an orders event (OrdersHost onEvent) */
@@ -230,6 +261,19 @@ export function extensionRewards(d: ExtensionRewardsDeps) {
         return chainRead(n, pool, who)
       },
       rewardsWithdrawOwed: async () => send(withdrawOwedCalldata()),
+      /**
+       * What a claim from the selected account would get now: this wallet's disclosure in check mode (it proves what
+       * it holds, up to `requiredCents`: the highest open station's threshold) checked by the site. Read only.
+       */
+      rewardsCheck: async (a) => {
+        if (!k.unlocked) throw new Error('The wallet is locked')
+        const requiredCents = a.requiredCents
+        if (typeof requiredCents !== 'number' || !Number.isSafeInteger(requiredCents) || requiredCents < 0 || requiredCents > 1e12) throw new Error('requiredCents must be whole cents')
+        const claimant = getAddress(k.selected.address)
+        const { core, network } = await d.uiVault()
+        const disclosure = await d.keepAlive(() => buildRewardDisclosure(vaultDisclosureSource(core, network, d.usd), { claimant, requiredCents, check: true }))
+        return requestRewardCheck(d.checkSite ?? CHECK_SITE, claimant, disclosure, d.fetchImpl ? { fetchImpl: d.fetchImpl } : {})
+      },
     } satisfies Record<string, (a: Record<string, unknown>) => Promise<unknown>>,
   }
 }

@@ -22,6 +22,7 @@ import type { Address, Hex } from 'viem'
 import type { PrivateKeyAccount } from 'viem/accounts'
 import { HyperliquidClient, signL1Action, signUserSignedAction, floatToWire, nextNonce, type HlUserSignedType, type Tif } from './hyperliquid'
 import { HlMarketPinError, assertPinnedMarket, verifyMarketPins } from './hlAssetPins'
+import { parseOutcomeCoin } from './hlOutcomeMeta'
 
 export * from './hlAssetPins'
 
@@ -421,7 +422,11 @@ export interface HlPerpBalance {
   positions: HlPosition[]
 }
 
-export interface HlSpotBalance { coin: string; tokenIndex: number; total: number; hold: number; usdValue: number }
+/**
+ * One spot balance. HIP-4 outcome shares are spot balances too: coin `+<encoding>` (hlOutcomeMeta.ts), valued at the
+ * mid of their `#<encoding>` book; `entryNtl` = what was paid for what is held (Hyperliquid's, when it sends it).
+ */
+export interface HlSpotBalance { coin: string; tokenIndex: number; total: number; hold: number; usdValue: number; entryNtl?: number }
 
 export interface HlOpenOrder {
   coin: string
@@ -857,8 +862,13 @@ export class HlTrader {
   }
 
   async cancel(coin: string, oid: number) {
-    const m = this.market(coin)
-    return this.statuses((await this.sendL1({ type: 'cancel', cancels: [{ a: m.assetId, o: oid }] })).response)
+    return this.statuses((await this.sendL1({ type: 'cancel', cancels: [{ a: this.assetOfOrder(coin), o: oid }] })).response)
+  }
+
+  /** the asset id of an open order's coin: a listed (pinned) market, or a HIP-4 outcome `#…` (id computed from the coin) */
+  private assetOfOrder(coin: string): number {
+    const o = coin.startsWith('#') ? parseOutcomeCoin(coin) : null
+    return o ? o.assetId : this.market(coin).assetId
   }
 
   async cancelByCloid(coin: string, cloid: Hex) {
@@ -871,6 +881,9 @@ export class HlTrader {
     const want = coin ? this.markets.get(coin).coin : undefined
     const open = (await this.openOrders()).filter((o) => !want || o.coin === want)
     const cancels = open.flatMap((o) => {
+      // outcome orders (`#…`) are not in the market list: their asset id is a function of the coin
+      const outcome = o.coin.startsWith('#') ? parseOutcomeCoin(o.coin) : null
+      if (outcome) return [{ a: outcome.assetId, o: o.oid }]
       const m = this.markets.find(o.coin)
       return m ? [{ a: this.verified(m).assetId, o: o.oid }] : []
     })
@@ -967,9 +980,12 @@ export class HlTrader {
     if (bal.some((b) => b.coin !== 'USDC') && !mids) mids = await this.client.info<Record<string, string>>({ type: 'allMids' })
     return bal.map((b) => {
       const total = Number(b.total)
-      const pair = b.coin === 'USDC' ? undefined : this.markets.spotPairOf(b.coin)
-      const px = b.coin === 'USDC' ? 1 : pair ? Number(mids?.[pair.coin] ?? pair.midPx ?? pair.markPx) : 0
-      return { coin: b.coin, tokenIndex: b.token, total, hold: Number(b.hold), usdValue: total * (px || 0) }
+      const outcome = parseOutcomeCoin(b.coin)
+      const pair = b.coin === 'USDC' || outcome ? undefined : this.markets.spotPairOf(b.coin)
+      // an outcome share is worth its side's mid (0..1); the book is `#…`, the balance `+…`
+      const px = b.coin === 'USDC' ? 1 : outcome ? Number(mids?.[outcome.coin] ?? 0) : pair ? Number(mids?.[pair.coin] ?? pair.midPx ?? pair.markPx) : 0
+      const entry = b.entryNtl === undefined ? NaN : Number(b.entryNtl)
+      return { coin: b.coin, tokenIndex: b.token, total, hold: Number(b.hold), usdValue: total * (Number.isFinite(px) && px > 0 ? px : 0), ...(Number.isFinite(entry) ? { entryNtl: entry } : {}) }
     })
   }
 

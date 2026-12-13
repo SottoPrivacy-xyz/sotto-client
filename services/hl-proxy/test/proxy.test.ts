@@ -240,3 +240,51 @@ test('refusals say how long to wait: 503 busy and 429 carry Retry-After, exposed
     await new Promise((ok) => server.close(ok))
   }
 })
+
+// ------------------------------------------------------------------ HIP-4 outcome markets (docs/PREDICT-HIP4.md)
+
+test('outcomes: outcomeMeta / outcomeTemplates / settledOutcome pass (cached as metadata), # coins pass, + tokens and junk do not', async () => {
+  assert.deepEqual(validateInfo({ type: 'outcomeMeta' }).req, { type: 'outcomeMeta' })
+  assert.deepEqual(validateInfo({ type: 'outcomeTemplates' }).req, { type: 'outcomeTemplates' })
+  assert.deepEqual(validateInfo({ type: 'settledOutcome', outcome: 95 }).req, { type: 'settledOutcome', outcome: 95 })
+  assert.equal(validateInfo({ type: 'outcomeMeta' }).spec[3], 'meta')
+  assert.deepEqual(validateInfo({ type: 'l2Book', coin: '#687360' }).req, { type: 'l2Book', coin: '#687360' })
+  assert.equal(validateInfo({ type: 'candleSnapshot', req: { coin: '#687361', interval: '1h', startTime: 1 } }).req.type, 'candleSnapshot')
+  const bad: unknown[] = [
+    { type: 'settledOutcome' }, // missing outcome
+    { type: 'settledOutcome', outcome: '95' },
+    { type: 'settledOutcome', outcome: -1 },
+    { type: 'settledOutcome', outcome: 1.5 },
+    { type: 'outcomeMeta', user: USER },
+    { type: 'outcomeDeployerLimits', venue: 'out' }, // deployer reads are not needed by the wallet
+    { type: 'l2Book', coin: '+687360' }, // a balance token is not a book
+    { type: 'l2Book', coin: '#' },
+    { type: 'l2Book', coin: '#68736a' },
+    { type: 'l2Book', coin: '#1234567890123' },
+    { type: 'l2Book', coin: 'BTC#1' },
+  ]
+  for (const b of bad) assert.throws(() => validateInfo(b), Error, JSON.stringify(b))
+  // cached like the other metadata reads: two viewers, one upstream call
+  const { calls, f } = upstream(() => [200, { outcomes: [], questions: [] }])
+  const p = createHlProxy({ fetch: f })
+  await p.info(JSON.stringify({ type: 'outcomeMeta' }))
+  const r = await p.info(JSON.stringify({ type: 'outcomeMeta' }))
+  assert.equal(r.cached, true)
+  assert.equal(calls.length, 1)
+})
+
+test('outcomes: an outcome order (asset 100_000_000 + 10 * outcome + side) and its cancel pass the exchange rules unchanged; builder code still required', async () => {
+  const cfg = { requireBuilder: { address: BUILDER, minFee: 25 } }
+  const nonce = 1797120000000
+  const order = (builder: { b: Address; f: number } | null) => orderAction([orderWire({ assetId: 100_687_360, isBuy: true, price: '0.47', size: '25', reduceOnly: false, type: { limit: { tif: 'Gtc' } } })], 'na', builder)
+  const ok = { action: order({ b: BUILDER as Address, f: 25 }), nonce, signature: await signL1Action(acct, order({ b: BUILDER as Address, f: 25 }), nonce, true), vaultAddress: null }
+  assert.deepEqual(validateExchange(ok, cfg).req.action, ok.action)
+  const noBuilder = { ...ok, action: order(null), signature: await signL1Action(acct, order(null), nonce, true) }
+  assert.throws(() => validateExchange(noBuilder, cfg), /builder code/)
+  const cancel = { type: 'cancel', cancels: [{ a: 100_687_360, o: 123456789 }] }
+  validateExchange({ action: cancel, nonce, signature: await signL1Action(acct, cancel, nonce, true) }, cfg)
+  // split / merge / negate are not used by the wallet and stay refused
+  const merge = { type: 'userOutcome', mergeOutcome: { outcome: 68736, amount: null } }
+  const mergeSig = await signL1Action(acct, merge, nonce, true)
+  assert.throws(() => validateExchange({ action: merge, nonce, signature: mergeSig }, cfg), /not allowed/)
+})

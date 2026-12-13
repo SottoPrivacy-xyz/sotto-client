@@ -11,23 +11,29 @@
  * One-off tasks give their points when done; volume tasks give points as USD volume accrues (capped). Finished wallet
  * actions (`DoneAction`, actions.ts) move counters kept ON THIS DEVICE.
  *
- * Privacy (the reason for this design):
- *  - nothing about tasks, points or progress is ever sent to a server: no request is made here at all;
+ * Privacy of the record on the device:
  *  - the record is stored where the wallet already encrypts (the site wallet: its viewing-key store; the extension:
  *    the keyring's encrypted state), per wallet / account;
  *  - it keeps counts and USD sums (cents) only — never an address, a hash, a token amount, a note or a time per action
  *    (only when tracking started and when each task first completed);
- *  - the only on-chain trace is the claim transaction itself, from the public address the user chooses.
+ *  - nothing about it is sent anywhere while the user uses the wallet.
  *
- * The contract does not check tasks (nothing outside the device can see them): the bar is the product's guide, not a
- * proof. What the contract (`SottoRewardsV3`, like V2) does check is an attestation: the site's route POST /api/rewards/attest
- * signs (claimant, level, deadline) only when the claiming address ITSELF deposited at least the station's USD
- * threshold into the Sotto vault (public `Shielded` events). Asking for it sends the site the claiming address and the
- * level, nothing else (no points, no tasks).
+ * The bar on the device is the product's guide, not a proof: the site never takes its points. CLAIMING is where privacy
+ * toward Sotto ends (owner decision 2026-12-10, after farmers claimed with points that existed only in their browser
+ * and one deposit cycled through many addresses): the contract (`SottoRewardsV3`, like V2) pays only with the site's
+ * attestation (POST /api/rewards/attest), and the site signs (claimant, level, deadline) only when the wallet's
+ * disclosure (rewardsProof.ts) shows
+ *  1. that it HOLDS the station's USD threshold in its private balance now (proofs over unspent notes), and
+ *  2. the station's points, recomputed by the site from the wallet's private transactions it verifies on chain. Tasks
+ *     with no on-chain trace (`verifiable: false`) give no points at all.
+ * The disclosure shows Sotto which private funds and actions are the wallet's and links them to the claiming address;
+ * both claim UIs say so before the user claims (DISCLOSURE_WARNING). The private key never leaves the wallet.
  */
-import { encodeFunctionData, parseAbi, type Hex } from 'viem'
+import { encodeFunctionData, getAddress, isAddress, parseAbi, type Address, type Hex } from 'viem'
 
 import type { DoneAction } from './actions'
+import { ERR, rpcError } from './errors'
+import type { RewardDisclosure } from './rewardsProof'
 
 export const REWARD_LEVELS = 3
 export type RewardLevel = 0 | 1 | 2
@@ -64,34 +70,44 @@ export interface RewardTask {
   /** where to do it: a site path (null: not on the site), an extension tab */
   site: string | null
   extension: 'home' | 'swap' | 'orders' | 'perps' | 'settings'
+  /**
+   * the site can check it on chain from the wallet's disclosure (rewardsProof.ts). A task without an on-chain trace
+   * (an order placed, a connection, which app made an action) cannot be checked: it gives 0 points.
+   */
+  verifiable: boolean
 }
 
 /**
- * THE CONFIG: station thresholds (points) and the tasks. Station 1 takes a minute or two (make private + one private
- * send); station 3 ~10+ minutes of real use and ~$200 of volume (the volumes cost only fees: a private swap is 0.3 %, a
- * withdrawal 0.3 %). Task ids are stable (stored progress refers to them); titles, points and targets may be tuned.
+ * THE CONFIG: station thresholds (points) and the tasks. Every point comes from a task the site verifies on chain at
+ * claim time. Station 1 takes a minute or two (make private + one private send = 100); station 2 a few minutes (a swap
+ * and a fresh withdrawal on top, ~$50 of volume); station 3 ~10+ minutes and ~$200 of volume (e.g. every one-off task
+ * but the HyperEVM send, plus ~$200 of swaps / meme trades / withdrawals: the volumes cost only fees, a private swap is
+ * 0.3 %, a withdrawal 0.3 %). Task ids are stable (stored progress refers to them); titles, points and targets may be
+ * tuned. The tasks that cannot be verified stay listed for their ids, at 0 points (the UIs do not show them).
  */
 export const REWARDS_CONFIG: { readonly stations: readonly [number, number, number]; readonly tasks: readonly RewardTask[] } = {
   stations: [100, 300, 700],
   tasks: [
-    { id: 'make-private', title: 'Make funds private', how: 'Deposit into your private balance, from this wallet or from MetaMask / Rabby.', points: 50, metric: 'shield', target: 1, unit: 'count', site: '/app/account', extension: 'home' },
-    { id: 'private-send', title: 'Send privately', how: 'Send any amount to a sotto1… address (your own works).', points: 50, metric: 'send', target: 1, unit: 'count', site: '/app/account', extension: 'home' },
-    { id: 'private-swap', title: 'Swap privately', how: 'Swap any token from your private balance.', points: 50, metric: 'swap', target: 1, unit: 'count', site: '/app/swap', extension: 'swap' },
-    { id: 'withdraw-fresh', title: 'Withdraw to a fresh address', how: 'Withdraw to an address outside your Sotto wallet (not one of its accounts).', points: 75, metric: 'withdrawFresh', target: 1, unit: 'count', site: '/app/account', extension: 'home' },
-    { id: 'meme-round', title: 'Buy and sell a meme', how: 'Quick-buy a meme, then quick-sell it.', points: 75, metric: 'memeRound', target: 1, unit: 'count', site: '/app/memes', extension: 'swap' },
-    { id: 'order-placed', title: 'Place an order', how: 'A limit, TP / SL, DCA or TWAP order that runs on this device.', points: 50, metric: 'orderPlaced', target: 1, unit: 'count', site: '/app/orders', extension: 'orders' },
-    { id: 'order-filled', title: 'An order fills', how: 'Keep the wallet unlocked until one of your orders runs.', points: 75, metric: 'orderFilled', target: 1, unit: 'count', site: '/app/orders', extension: 'orders' },
-    { id: 'perps-round', title: 'Open and close a perps trade', how: 'Fund perps privately, open a long or short, close it.', points: 100, metric: 'perpsRound', target: 1, unit: 'count', site: '/app/perps', extension: 'perps' },
-    { id: 'hyperevm-send', title: 'Send to HyperEVM', how: 'Send USDC privately to an address on HyperEVM (in the extension).', points: 75, metric: 'hyperEvm', target: 1, unit: 'count', site: null, extension: 'home' },
-    { id: 'sotto-connect', title: 'Connect with Sotto Connect', how: 'Connect the Sotto extension to the Sotto site.', points: 50, metric: 'connect', target: 1, unit: 'count', site: null, extension: 'settings' },
-    { id: 'use-extension', title: 'Use the extension', how: 'Make any private action with the Sotto extension.', points: 50, metric: 'extension', target: 1, unit: 'count', site: null, extension: 'home' },
-    { id: 'swap-volume', title: 'Private swaps: $200', how: '1 point per $1 swapped from your private balance.', points: 200, metric: 'swapUsd', target: 200, unit: 'usd', site: '/app/swap', extension: 'swap' },
-    { id: 'meme-volume', title: 'Meme trades: $100', how: '1 point per $1 of meme buys and sells on Onchain.', points: 100, metric: 'memeUsd', target: 100, unit: 'usd', site: '/app/memes', extension: 'swap' },
-    { id: 'withdraw-volume', title: 'Withdrawals: $100', how: '1 point per $1 of HYPE or USDC withdrawn to an address outside your Sotto wallet.', points: 100, metric: 'withdrawUsd', target: 100, unit: 'usd', site: '/app/account', extension: 'home' },
+    { id: 'make-private', title: 'Make funds private', how: 'Deposit into your private balance, from this wallet or from MetaMask / Rabby.', points: 50, metric: 'shield', target: 1, unit: 'count', site: '/app/account', extension: 'home', verifiable: true },
+    { id: 'private-send', title: 'Send privately', how: 'Send any amount to a sotto1… address (your own works).', points: 50, metric: 'send', target: 1, unit: 'count', site: '/app/account', extension: 'home', verifiable: true },
+    { id: 'private-swap', title: 'Swap privately', how: 'Swap any token from your private balance.', points: 100, metric: 'swap', target: 1, unit: 'count', site: '/app/swap', extension: 'swap', verifiable: true },
+    { id: 'withdraw-fresh', title: 'Withdraw to a fresh address', how: 'Withdraw to a new address that has never sent a transaction (not the one you claim to).', points: 100, metric: 'withdrawFresh', target: 1, unit: 'count', site: '/app/account', extension: 'home', verifiable: true },
+    { id: 'meme-round', title: 'Buy and sell a meme', how: 'Quick-buy a meme, then quick-sell it.', points: 100, metric: 'memeRound', target: 1, unit: 'count', site: '/app/memes', extension: 'swap', verifiable: true },
+    { id: 'order-placed', title: 'Place an order', how: 'A limit, TP / SL, DCA or TWAP order that runs on this device.', points: 0, metric: 'orderPlaced', target: 1, unit: 'count', site: '/app/orders', extension: 'orders', verifiable: false },
+    { id: 'order-filled', title: 'An order fills', how: 'Keep the wallet unlocked until one of your orders runs.', points: 0, metric: 'orderFilled', target: 1, unit: 'count', site: '/app/orders', extension: 'orders', verifiable: false },
+    { id: 'perps-round', title: 'Fund perps and bring it back', how: 'Fund perps privately, trade, then return the USDC to your private balance.', points: 125, metric: 'perpsRound', target: 1, unit: 'count', site: '/app/perps', extension: 'perps', verifiable: true },
+    { id: 'hyperevm-send', title: 'Send to HyperEVM', how: 'Send USDC privately to an address on HyperEVM (in the extension).', points: 100, metric: 'hyperEvm', target: 1, unit: 'count', site: null, extension: 'home', verifiable: true },
+    { id: 'sotto-connect', title: 'Connect with Sotto Connect', how: 'Connect the Sotto extension to the Sotto site.', points: 0, metric: 'connect', target: 1, unit: 'count', site: null, extension: 'settings', verifiable: false },
+    { id: 'use-extension', title: 'Use the extension', how: 'Make any private action with the Sotto extension.', points: 0, metric: 'extension', target: 1, unit: 'count', site: null, extension: 'home', verifiable: false },
+    { id: 'swap-volume', title: 'Private swaps: $200', how: '1 point per $1 of USDC, HYPE, BTC or ETH value swapped from your private balance.', points: 200, metric: 'swapUsd', target: 200, unit: 'usd', site: '/app/swap', extension: 'swap', verifiable: true },
+    { id: 'meme-volume', title: 'Meme trades: $100', how: '1 point per $1 of meme buys and sells (their HYPE side).', points: 100, metric: 'memeUsd', target: 100, unit: 'usd', site: '/app/memes', extension: 'swap', verifiable: true },
+    { id: 'withdraw-volume', title: 'Withdrawals: $100', how: '1 point per $1 of USDC, HYPE, BTC or ETH withdrawn to fresh addresses.', points: 100, metric: 'withdrawUsd', target: 100, unit: 'usd', site: '/app/account', extension: 'home', verifiable: true },
   ],
 }
 
 export const REWARD_TASKS = REWARDS_CONFIG.tasks
+/** the tasks that give points (the ones the UIs list) */
+export const COUNTED_TASKS = REWARD_TASKS.filter((t) => t.verifiable && t.points > 0)
 
 // ------------------------------------------------------------------ the stored record
 
@@ -414,23 +430,70 @@ export function parseRewardAttestation(p: Record<string, unknown>): RewardAttest
 /** the site's route that signs claims (same origin for the site; the extension calls the official site) */
 export const REWARDS_ATTEST_PATH = '/api/rewards/attest'
 
-/** why the route did not sign */
-export type AttestRefusal = 'low-deposit' | 'claimed' | 'paused' | 'level-disabled' | 'contract' | 'closed'
+/**
+ * why the route did not sign: `low-held` too little held in the private balance, `low-points` too few points from the
+ * actions the site verified, `bound` funds or actions that already backed a claim to another address, `bad-disclosure`
+ * the wallet's disclosure did not check out; the rest are the pool's own rules
+ */
+export type AttestRefusal = 'low-held' | 'low-points' | 'bound' | 'bad-disclosure' | 'claimed' | 'paused' | 'level-disabled' | 'contract' | 'closed'
+
+/** what the site found (cents held, verified points) and what the station needs */
+export interface AttestNumbers {
+  heldCents: number
+  requiredCents: number
+  points: number
+  requiredPoints: number
+}
 
 /** the route's answer (`{ data }` of POST /api/rewards/attest) */
 export type AttestResult =
-  | { ok: true; level: RewardLevel; deadline: string; signature: Hex; depositedCents: number; requiredCents: number }
-  | { ok: false; level: RewardLevel; reason: AttestRefusal; depositedCents: number; requiredCents: number; message: string }
+  | ({ ok: true; level: RewardLevel; deadline: string; signature: Hex } & AttestNumbers)
+  | ({
+      ok: false
+      level: RewardLevel
+      reason: AttestRefusal
+      message: string
+      /** low-points: the counted tasks the site did not verify as done (task ids) */
+      missing: string[]
+      /** bad-disclosure: what did not check out (a short plain sentence) */
+      detail?: string
+    } & AttestNumbers)
 
 /** whole dollars, rounded down ("$40", "$1,000") */
 export const usdWhole = (cents: number) => `$${Math.floor(Math.max(0, cents) / 100).toLocaleString('en-US')}`
 
+/** the sentence for too little held (the wallet refuses with it before proving; the site sends the same one) */
+export const heldMessage = (requiredCents: number, heldCents: number) =>
+  `Hold ${usdWhole(requiredCents)} in your private balance; you hold ${usdWhole(heldCents)}.`
+
+/** a claim the wallet refuses before proving anything (the message is the sentence to show) */
+export class RewardClaimError extends Error {}
+
+/** the Sotto Connect method that returns the claim's disclosure (official site only; connected with the balance shared) */
+export const REWARDS_DISCLOSE_METHOD = 'sotto_rewardsDisclose'
+
+/** what the user reads before claiming (both claim UIs) */
+export const DISCLOSURE_WARNING =
+  'Claiming shows Sotto which private actions and funds are yours, and links them to the address you claim to. Your private key never leaves the wallet.'
+
+const TASK_TITLE = new Map(REWARD_TASKS.map((t) => [t.id, t.title]))
+const listTasks = (ids: readonly string[]) => {
+  const titles = ids.map((id) => TASK_TITLE.get(id) ?? id)
+  return titles.length > 4 ? `${titles.slice(0, 4).join(', ')} and ${titles.length - 4} more` : titles.join(', ')
+}
+
 /** the plain sentence for a refusal (the route sends the same one; both wallets show this) */
-export function attestRefusalMessage(r: { level: RewardLevel; reason: AttestRefusal; depositedCents: number; requiredCents: number }): string {
+export function attestRefusalMessage(r: { level: RewardLevel; reason: AttestRefusal; missing?: readonly string[]; detail?: string } & AttestNumbers): string {
   const station = `Station ${r.level + 1}`
   switch (r.reason) {
-    case 'low-deposit':
-      return `${station} needs ${usdWhole(r.requiredCents)} deposited from this address; you have ${usdWhole(r.depositedCents)}.`
+    case 'low-held':
+      return heldMessage(r.requiredCents, r.heldCents)
+    case 'low-points':
+      return `${station} needs ${r.requiredPoints} points from private actions Sotto can check; yours count ${r.points}.${r.missing?.length ? ` Not verified yet: ${listTasks(r.missing)}.` : ''}`
+    case 'bound':
+      return 'Some of these private funds or actions already backed a claim to another address. Each can back one address only.'
+    case 'bad-disclosure':
+      return `Your wallet's proof did not check out${r.detail ? `: ${r.detail}` : '.'}`
     case 'claimed':
       return `This address has already claimed ${station.toLowerCase()}.`
     case 'paused':
@@ -445,23 +508,24 @@ export function attestRefusalMessage(r: { level: RewardLevel; reason: AttestRefu
 }
 
 const isLevel = (v: unknown): v is RewardLevel => v === 0 || v === 1 || v === 2
-const REFUSALS: readonly AttestRefusal[] = ['low-deposit', 'claimed', 'paused', 'level-disabled', 'contract', 'closed']
+const REFUSALS: readonly AttestRefusal[] = ['low-held', 'low-points', 'bound', 'bad-disclosure', 'claimed', 'paused', 'level-disabled', 'contract', 'closed']
 
-/** the route's `data`, checked; null when it is not one */
+/** the route's `data`, checked; null when it is not one (the message is rebuilt here, never taken as sent) */
 export function parseAttestResult(x: unknown): AttestResult | null {
   if (!x || typeof x !== 'object') return null
   const o = x as Record<string, unknown>
   if (!isLevel(o.level)) return null
-  const dep = Number(o.depositedCents)
-  const req = Number(o.requiredCents)
-  if (!Number.isFinite(dep) || !Number.isFinite(req)) return null
+  const n = { heldCents: Number(o.heldCents), requiredCents: Number(o.requiredCents), points: Number(o.points), requiredPoints: Number(o.requiredPoints) }
+  if (!Object.values(n).every((v) => Number.isFinite(v))) return null
   if (o.ok === true) {
     if (typeof o.deadline !== 'string' || !/^\d{1,20}$/.test(o.deadline)) return null
     if (typeof o.signature !== 'string' || !/^0x[0-9a-fA-F]{130}$/.test(o.signature)) return null
-    return { ok: true, level: o.level, deadline: o.deadline, signature: o.signature as Hex, depositedCents: dep, requiredCents: req }
+    return { ok: true, level: o.level, deadline: o.deadline, signature: o.signature as Hex, ...n }
   }
   if (o.ok === false && REFUSALS.includes(o.reason as AttestRefusal)) {
-    const r = { level: o.level, reason: o.reason as AttestRefusal, depositedCents: dep, requiredCents: req }
+    const missing = Array.isArray(o.missing) ? o.missing.filter((id): id is string => typeof id === 'string' && TASK_TITLE.has(id)) : []
+    const detail = typeof o.detail === 'string' && o.detail.length <= 200 ? o.detail.replace(/[^\x20-\x7e…]/g, '') : undefined
+    const r = { level: o.level, reason: o.reason as AttestRefusal, missing, ...(detail ? { detail } : {}), ...n }
     return { ok: false, ...r, message: attestRefusalMessage(r) }
   }
   return null
@@ -469,57 +533,350 @@ export function parseAttestResult(x: unknown): AttestResult | null {
 
 /**
  * Ask the site to sign a claim for `address` at `level`, with the claim button's Turnstile token (the route refuses
- * without a fresh one). `base` = the site's origin ('' on the site itself). Resolves
- * with the signed attestation, or rejects with an Error whose message is the plain sentence to show (a refusal: too
- * little deposited, this station already claimed, …; or the route being unreachable).
+ * without a fresh one) and the wallet's disclosure (rewardsProof.ts: held funds and private actions, shown to the site
+ * for this claim). `base` = the site's origin ('' on the site itself). Resolves with the signed attestation, or rejects
+ * with an Error whose message is the plain sentence to show (a refusal: too little held, a task not verified, this
+ * station already claimed, …; or the route being unreachable).
  */
 export async function requestRewardAttestation(
   base: string,
   address: string,
   level: RewardLevel,
-  o: { turnstileToken?: string; fetchImpl?: typeof fetch } = {},
-): Promise<RewardAttestation & { depositedCents: number; requiredCents: number }> {
+  o: { turnstileToken?: string; /** the RewardDisclosure as the wallet returned it (the site checks it) */ disclosure?: unknown; fetchImpl?: typeof fetch } = {},
+): Promise<RewardAttestation & AttestNumbers> {
   const fetchImpl = o.fetchImpl ?? fetch
   let res: Response
   try {
     res = await fetchImpl(`${base}${REWARDS_ATTEST_PATH}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ address, level, turnstileToken: o.turnstileToken ?? '' }),
+      body: JSON.stringify({ address, level, turnstileToken: o.turnstileToken ?? '', disclosure: o.disclosure ?? null }),
       credentials: 'omit',
     })
   } catch {
-    throw new Error('Could not reach the Sotto site to check your deposits. Try again in a moment.')
+    throw new Error('Could not reach the Sotto site to check your claim. Try again in a moment.')
   }
   const body = (await res.json().catch(() => null)) as { data?: unknown; error?: { message?: unknown } } | null
   if (!res.ok) {
-    const m = body?.error && typeof body.error.message === 'string' ? body.error.message : `The deposit check failed (HTTP ${res.status}).`
+    const m = body?.error && typeof body.error.message === 'string' ? body.error.message : `The claim check failed (HTTP ${res.status}).`
     throw new Error(m)
   }
   const r = parseAttestResult(body?.data)
-  if (!r || r.level !== level) throw new Error('The deposit check answered something unexpected.')
-  if (!r.ok) throw Object.assign(new Error(r.message), { reason: r.reason, depositedCents: r.depositedCents, requiredCents: r.requiredCents })
-  return { level: r.level, deadline: BigInt(r.deadline), signature: r.signature, depositedCents: r.depositedCents, requiredCents: r.requiredCents }
+  if (!r || r.level !== level) throw new Error('The claim check answered something unexpected.')
+  if (!r.ok) throw Object.assign(new Error(r.message), { reason: r.reason, missing: r.missing, heldCents: r.heldCents, requiredCents: r.requiredCents, points: r.points, requiredPoints: r.requiredPoints })
+  return { level: r.level, deadline: BigInt(r.deadline), signature: r.signature, heldCents: r.heldCents, requiredCents: r.requiredCents, points: r.points, requiredPoints: r.requiredPoints }
 }
 
-// ------------------------------------------------------------------ Sotto Connect (sotto_rewards)
+// ------------------------------------------------------------------ the check before claiming (site route)
+
+/**
+ * The site's read-only check (POST /api/rewards/check): the same disclosure and the same verification as a claim, but
+ * the site never signs and never remembers the notes or transactions for an address. It answers what a claim would get
+ * right now: which tasks it verified on chain, the verified points and the held USD against every station.
+ */
+export const REWARDS_CHECK_PATH = '/api/rewards/check'
+
+/** what the user reads before the first check (both UIs) */
+export const CHECK_WARNING =
+  'Checking shows sottoprivacy.xyz which private funds and actions are yours, and links them to the address you check for, the same as a claim. Nothing is claimed or sent on chain, and your private key never leaves the wallet.'
+
+/**
+ * Why a task is or is not verified: `verified`; `partial` a volume task with some volume verified; `none-found` no
+ * transaction of that kind among the ones the wallet showed; the rest name what is missing for a two-part task or a
+ * withdrawal that does not count.
+ */
+export type TaskHint =
+  | 'verified'
+  | 'partial'
+  | 'none-found'
+  | 'withdraw-not-fresh'
+  | 'withdraw-unchecked'
+  | 'meme-buy-missing'
+  | 'meme-sell-missing'
+  | 'perps-return-missing'
+const TASK_HINTS: readonly TaskHint[] = ['verified', 'partial', 'none-found', 'withdraw-not-fresh', 'withdraw-unchecked', 'meme-buy-missing', 'meme-sell-missing', 'perps-return-missing']
+
+/** one counted task as the site verified it */
+export interface CheckedTask {
+  id: string
+  verified: boolean
+  /** the verified value (count or USD), capped at the target */
+  value: number
+  target: number
+  unit: 'count' | 'usd'
+  points: number
+  maxPoints: number
+  hint: TaskHint
+}
+
+/** what a claim at one station would get now: `ok` = the site would sign it */
+export interface CheckedStation {
+  level: RewardLevel
+  ok: boolean
+  reason: AttestRefusal | null
+  /** the plain sentence (rebuilt from the fields, never taken as sent); '' when ok */
+  message: string
+  missing: string[]
+  detail?: string
+  requiredCents: number
+  requiredPoints: number
+}
+
+/** why a transaction or held note the wallet showed was not counted */
+export type NotCountedReason = 'no-tx' | 'reverted' | 'not-yours' | 'no-task' | 'spent' | 'unpriced'
+const NOT_COUNTED: readonly NotCountedReason[] = ['no-tx', 'reverted', 'not-yours', 'no-task', 'spent', 'unpriced']
+
+/** the route's answer (`{ data }` of POST /api/rewards/check) */
+export interface RewardCheck {
+  address: string
+  /** USD cents of the unspent held notes the site verified */
+  heldCents: number
+  /** the points of the transactions the site verified */
+  points: number
+  tasks: CheckedTask[]
+  stations: [CheckedStation, CheckedStation, CheckedStation]
+  /** what the site verified: held notes and transactions */
+  counted: { notes: number; txs: number }
+  /** of those, how many already backed a claim to ANOTHER address (a claim would be refused: `bound`) */
+  bound: { notes: number; txs: number }
+  /** what was shown but not counted, by reason */
+  notCounted: { reason: NotCountedReason; n: number }[]
+  /** the disclosure did not check out (nothing above is verified then) */
+  detail: string | null
+}
+
+/** the sentence for a task's state in a check */
+export function taskHintMessage(t: Pick<CheckedTask, 'hint' | 'value' | 'target' | 'unit'>): string {
+  const usd = (n: number) => `$${Math.floor(Math.max(0, n)).toLocaleString('en-US')}`
+  switch (t.hint) {
+    case 'verified':
+      return 'Verified on chain.'
+    case 'partial':
+      return `${usd(t.value)} of ${usd(t.target)} verified on chain so far.`
+    case 'none-found':
+      return 'Not verified yet: none found among the private transactions your wallet showed.'
+    case 'withdraw-not-fresh':
+      return 'Not verified yet: your withdrawals went to addresses that had sent transactions before, or to the address you claim to.'
+    case 'withdraw-unchecked':
+      return 'Not verified yet: the site could not check whether the address was fresh right now. Check again later.'
+    case 'meme-buy-missing':
+      return 'Not verified yet: a meme sell was found, but no meme buy.'
+    case 'meme-sell-missing':
+      return 'Not verified yet: a meme buy was found. Sell it to finish.'
+    case 'perps-return-missing':
+      return 'Not verified yet: a perps funding was found, but no return to your private balance.'
+  }
+}
+
+/** the sentence for what was not counted ("2 transactions: not shown to be this wallet's") */
+export function notCountedMessage(x: { reason: NotCountedReason; n: number }): string {
+  const tx = `${x.n} transaction${x.n === 1 ? '' : 's'}`
+  const note = `${x.n} held note${x.n === 1 ? '' : 's'}`
+  switch (x.reason) {
+    case 'no-tx':
+      return `${tx} not found on chain.`
+    case 'reverted':
+      return `${tx} failed on chain.`
+    case 'not-yours':
+      return `${tx} not shown to be this wallet's.`
+    case 'no-task':
+      return `${tx} that no task counts.`
+    case 'spent':
+      return `${note} already spent.`
+    case 'unpriced':
+      return `${note} in tokens that do not count toward the held amount (only USDC, USDT0, HYPE, kHYPE, BTC and ETH do).`
+  }
+}
+
+/**
+ * The next step after a check, in one sentence: the stations a claim would get now, else what the lowest open station
+ * still needs (held USD and points together), else its refusal.
+ */
+export function checkNextStep(r: RewardCheck): string {
+  const ready = r.stations.filter((s) => s.ok)
+  if (ready.length) {
+    const names = ready.map((s) => s.level + 1).join(' and ')
+    return `Station ${names} ${ready.length > 1 ? 'are' : 'is'} ready: claim ${ready.length > 1 ? 'them' : 'it'} now, before your private balance changes.`
+  }
+  const open = r.stations.filter((s) => s.reason !== 'claimed')
+  if (!open.length) return 'Every station is claimed for this address.'
+  const s = open[0]
+  if (s.reason === 'low-held' || s.reason === 'low-points') {
+    const parts: string[] = []
+    if (r.heldCents < s.requiredCents) parts.push(`hold ${usdWhole(s.requiredCents - r.heldCents + 99)} more in your private balance (USDC, HYPE, BTC or ETH)`)
+    if (r.points < s.requiredPoints) {
+      const todo = r.tasks.filter((t) => !t.verified).map((t) => t.id)
+      parts.push(`earn ${s.requiredPoints - r.points} more verified points${todo.length ? ` (for example: ${listTasks(todo.slice(0, 2))})` : ''}`)
+    }
+    if (parts.length) return `To claim station ${s.level + 1}, ${parts.join(' and ')}.`
+  }
+  return s.message
+}
+
+/** a station's verdict as a short label and its tone (both check UIs); the full sentence is `message` / checkNextStep */
+export function checkStationLabel(s: CheckedStation, r: Pick<RewardCheck, 'heldCents' | 'points'>): { text: string; tone: 'ok' | 'warn' | 'bad' | 'plain' } {
+  if (s.ok) return { text: 'Ready to claim', tone: 'ok' }
+  switch (s.reason) {
+    case 'claimed':
+      return { text: 'Claimed', tone: 'plain' }
+    case 'low-held':
+    case 'low-points': {
+      const short: string[] = []
+      if (r.heldCents < s.requiredCents) short.push(`${usdWhole(s.requiredCents - r.heldCents + 99)} more held`)
+      if (r.points < s.requiredPoints) short.push(`${(s.requiredPoints - r.points).toLocaleString('en-US')} pts more`)
+      return { text: short.length ? `Needs ${short.join(' and ')}` : 'Not yet', tone: 'warn' }
+    }
+    case 'bound':
+      return { text: 'Used by another address', tone: 'bad' }
+    case 'bad-disclosure':
+      return { text: 'Proof did not check out', tone: 'bad' }
+    case 'paused':
+      return { text: 'Claims paused', tone: 'plain' }
+    case 'level-disabled':
+      return { text: 'Not paying now', tone: 'plain' }
+    case 'contract':
+      return { text: 'Not a wallet address', tone: 'bad' }
+    case 'closed':
+      return { text: 'Claiming closed', tone: 'plain' }
+    default:
+      return { text: 'Not yet', tone: 'warn' }
+  }
+}
+
+/**
+ * How much the wallet proves for a check: the highest held threshold (`minDepositsCents`) among the stations still open
+ * for the address (`phases[level] === 'none'`; all when unknown or none open), so one check answers every open
+ * station; 0 when the thresholds are unknown (an old pool).
+ */
+export function checkRequiredCents(minDepositsCents: readonly number[] | null | undefined, phases: readonly (StationClaimPhase | undefined)[] | null | undefined): number {
+  if (!minDepositsCents || minDepositsCents.length < REWARD_LEVELS) return 0
+  const levels = [0, 1, 2]
+  const open = levels.filter((l) => !phases || phases[l] === undefined || phases[l] === 'none')
+  const v = Math.max(0, ...(open.length ? open : levels).map((l) => Number(minDepositsCents[l]) || 0))
+  return Math.min(Math.floor(v), 1e12)
+}
+
+const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : null)
+
+/** the route's `data`, checked; null when it is not one (station sentences are rebuilt here) */
+export function parseRewardCheck(x: unknown): RewardCheck | null {
+  if (!x || typeof x !== 'object') return null
+  const o = x as Record<string, unknown>
+  const heldCents = num(o.heldCents), points = num(o.points)
+  if (typeof o.address !== 'string' || !isAddress(o.address, { strict: false }) || heldCents === null || points === null) return null
+  if (!Array.isArray(o.stations) || o.stations.length !== REWARD_LEVELS || !Array.isArray(o.tasks)) return null
+  const stations: CheckedStation[] = []
+  for (const [i, raw] of o.stations.entries()) {
+    if (!raw || typeof raw !== 'object') return null
+    const st = raw as Record<string, unknown>
+    const requiredCents = num(st.requiredCents), requiredPoints = num(st.requiredPoints)
+    if (st.level !== i || requiredCents === null || requiredPoints === null) return null
+    const level = i as RewardLevel
+    if (st.ok === true) {
+      stations.push({ level, ok: true, reason: null, message: '', missing: [], requiredCents, requiredPoints })
+      continue
+    }
+    if (!REFUSALS.includes(st.reason as AttestRefusal)) return null
+    const missing = Array.isArray(st.missing) ? st.missing.filter((id): id is string => typeof id === 'string' && TASK_TITLE.has(id)) : []
+    const detail = typeof st.detail === 'string' && st.detail.length <= 200 ? st.detail.replace(/[^\x20-\x7e…]/g, '') : undefined
+    const r = { level, reason: st.reason as AttestRefusal, missing, ...(detail ? { detail } : {}), heldCents, requiredCents, points, requiredPoints }
+    stations.push({ level, ok: false, reason: r.reason, message: attestRefusalMessage(r), missing, ...(detail ? { detail } : {}), requiredCents, requiredPoints })
+  }
+  const tasks: CheckedTask[] = []
+  for (const raw of o.tasks) {
+    if (!raw || typeof raw !== 'object') continue
+    const t = raw as Record<string, unknown>
+    const value = num(t.value), target = num(t.target), p = num(t.points), maxPoints = num(t.maxPoints)
+    if (typeof t.id !== 'string' || !TASK_TITLE.has(t.id) || value === null || target === null || p === null || maxPoints === null) continue
+    if (!TASK_HINTS.includes(t.hint as TaskHint)) continue
+    tasks.push({ id: t.id, verified: t.verified === true, value, target, unit: t.unit === 'usd' ? 'usd' : 'count', points: p, maxPoints, hint: t.hint as TaskHint })
+  }
+  const pair = (v: unknown) => {
+    const q = v && typeof v === 'object' ? (v as Record<string, unknown>) : {}
+    return { notes: num(q.notes) ?? 0, txs: num(q.txs) ?? 0 }
+  }
+  const notCounted = Array.isArray(o.notCounted)
+    ? o.notCounted.flatMap((v) => {
+        const q = v && typeof v === 'object' ? (v as Record<string, unknown>) : {}
+        const n = num(q.n)
+        return NOT_COUNTED.includes(q.reason as NotCountedReason) && n !== null && n > 0 ? [{ reason: q.reason as NotCountedReason, n }] : []
+      })
+    : []
+  const detail = typeof o.detail === 'string' && o.detail.length <= 200 ? o.detail.replace(/[^\x20-\x7e…]/g, '') : null
+  return {
+    address: getAddress(o.address),
+    heldCents,
+    points,
+    tasks,
+    stations: stations as RewardCheck['stations'],
+    counted: pair(o.counted),
+    bound: pair(o.bound),
+    notCounted,
+    detail,
+  }
+}
+
+/**
+ * Ask the site what a claim by `address` would get now, with the wallet's disclosure built for a check
+ * (`sotto_rewardsDisclose { check: true }`). `base` = the site's origin ('' on the site itself). Resolves with the
+ * check, or rejects with an Error whose message is the plain sentence to show.
+ */
+export async function requestRewardCheck(base: string, address: string, disclosure: unknown, o: { fetchImpl?: typeof fetch } = {}): Promise<RewardCheck> {
+  const fetchImpl = o.fetchImpl ?? fetch
+  let res: Response
+  try {
+    res = await fetchImpl(`${base}${REWARDS_CHECK_PATH}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ address, disclosure }),
+      credentials: 'omit',
+    })
+  } catch {
+    throw new Error('Could not reach the Sotto site to check. Try again in a moment.')
+  }
+  const body = (await res.json().catch(() => null)) as { data?: unknown; error?: { message?: unknown } } | null
+  if (!res.ok) {
+    const m = body?.error && typeof body.error.message === 'string' ? body.error.message.slice(0, 200) : `The check failed (HTTP ${res.status}).`
+    throw new Error(m)
+  }
+  const r = parseRewardCheck(body?.data)
+  if (!r || r.address.toLowerCase() !== address.toLowerCase()) throw new Error('The check answered something unexpected.')
+  return r
+}
+
+// ------------------------------------------------------------------ Sotto Connect (sotto_rewards, sotto_rewardsDisclose)
 
 export const REWARDS_METHOD = 'sotto_rewards'
 
+/** the claim's disclosure for `claimant`, built by the wallet (rewardsProof.ts buildRewardDisclosure over vaultDisclosureSource) */
+export type DiscloseFn = (origin: string, o: { claimant: Address; requiredCents: number; check?: boolean }) => Promise<RewardDisclosure>
+
+const invalid = (m: string) => rpcError(ERR.invalidParams, m)
+
 /**
- * The add-on method for `ConnectBackend.extraMethods` (both wallets build it the same way):
+ * The add-on methods for `ConnectBackend.extraMethods` (both wallets build them the same way):
  *
  *   sotto_rewards { deposited?: true } -> RewardStatus
+ *   sotto_rewardsDisclose { claimant, requiredCents, check? } -> RewardDisclosure
  *
- * The official site reads the wallet's own progress (points, counts and USD sums; no history). SottoConnect lets it
- * through only for a connected site with the private balance shared (the same grant as sotto_getBalances: progress says
- * what kind of actions the wallet made). `deposited: true` is how the site reports a deposit paid by another wallet
- * (MetaMask / Rabby) that this wallet prepared with sotto_prepareDeposit: it counts as "Make funds private" only if this
- * origin prepared one in the last 30 min (once per prepare). A read: never extends the auto-lock.
+ * The official site reads the wallet's own progress (points, counts and USD sums; no history). SottoConnect lets both
+ * through only for an official origin connected with the private balance shared (the same grant as sotto_getBalances).
+ * `deposited: true` is how the site reports a deposit paid by another wallet (MetaMask / Rabby) that this wallet
+ * prepared with sotto_prepareDeposit: it counts as "Make funds private" only if this origin prepared one in the last
+ * 30 min (once per prepare). A read: never extends the auto-lock.
+ *
+ * `sotto_rewardsDisclose` is the claim (the site asks it only after the user confirmed a claim and saw
+ * DISCLOSURE_WARNING): the wallet's held notes with unsent proofs and its private transactions (rewardsProof.ts),
+ * for the site's attestation. `requiredCents` (the station's threshold, from the pool) only says how much to prove.
+ * A wallet that already sees too little held refuses at once with the plain sentence (-32602, data.reason REWARDS_REFUSED),
+ * except for a CHECK (`check: true`, the site's "Check" button before claiming, after CHECK_WARNING): then it proves
+ * what it holds and the site says what is missing (POST /api/rewards/check: never signs, never binds).
  */
 export function rewardsConnectMethods(o: {
   book: () => RewardBook | null
   takeDepositPrepared: (origin: string) => boolean
+  /** absent: the wallet cannot disclose (4200) */
+  disclose?: DiscloseFn
 }): Record<string, (origin: string, p: Record<string, unknown>) => Promise<unknown>> {
   return {
     [REWARDS_METHOD]: async (origin, p) => {
@@ -528,6 +885,20 @@ export function rewardsConnectMethods(o: {
       if (p.deposited !== undefined && p.deposited !== true) throw Object.assign(new Error('deposited must be true'), { code: -32602 })
       if (p.deposited === true && o.takeDepositPrepared(origin)) await book.record({ kind: 'shield' })
       return book.status()
+    },
+    [REWARDS_DISCLOSE_METHOD]: async (origin, p) => {
+      if (!o.disclose) throw rpcError(ERR.unsupportedMethod, 'This wallet cannot prove a rewards claim yet. Update it.')
+      if (!o.book()) throw Object.assign(new Error('The Sotto wallet is locked'), { code: 4900 })
+      if (typeof p.claimant !== 'string' || !isAddress(p.claimant, { strict: false })) throw invalid('claimant must be an address')
+      const requiredCents = p.requiredCents
+      if (typeof requiredCents !== 'number' || !Number.isSafeInteger(requiredCents) || requiredCents < 0 || requiredCents > 1e12) throw invalid('requiredCents must be whole cents')
+      if (p.check !== undefined && p.check !== true) throw invalid('check must be true')
+      try {
+        return await o.disclose(origin, { claimant: getAddress(p.claimant), requiredCents, ...(p.check === true ? { check: true } : {}) })
+      } catch (e) {
+        if (e instanceof RewardClaimError) throw rpcError(ERR.invalidParams, e.message, { reason: 'REWARDS_REFUSED' })
+        throw e
+      }
     },
   }
 }

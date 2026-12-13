@@ -11,7 +11,7 @@ import { vaultArtifactFiles, type HonkArtifacts, type HonkProof, type ProofLane,
 export type VaultInputs = Parameters<VaultProverLike['prove']>[0]
 
 export interface Prover extends VaultProverLike {
-  readonly id: 'in-worker' | 'offscreen'
+  readonly id: 'in-worker' | 'offscreen' | 'auto'
   prove(inputs: VaultInputs, lane?: ProofLane): Promise<HonkProof>
   /** load bb.js, the circuit, the verification key and the SRS now, so the next proof only pays for proving */
   warmup(): Promise<void>

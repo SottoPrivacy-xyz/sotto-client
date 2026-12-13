@@ -11,7 +11,7 @@
  *    sends trades above the per-trade limit through the confirm sheet instead (see the web terminals).
  * Account actions that are not part of Sotto Connect (shield, private send, withdraw) are exposed directly.
  */
-import { EncryptedStore, type KVStore, type VaultProverLike } from '@sotto/client'
+import { EncryptedStore, waitReceipt, type KVStore, type VaultProverLike } from '@sotto/client'
 import { createPublicClient, createWalletClient, defineChain, encodeFunctionData, erc20Abi, formatUnits, getAddress, http, isAddress, type Address, type Hex } from 'viem'
 import { nameStatus, registerName, setNamePqKey, type NameRegistries, type NameStatus } from './names'
 import { unwrapWhype, whypeOf } from './unwrapWhype'
@@ -231,7 +231,7 @@ export class SiteConnect {
           send: async (from, to, data) => {
             const wallet = createWalletClient({ account: from, chain: chainOf(n), transport: http(n.rpcUrl) })
             const hash = await wallet.sendTransaction({ account: from, chain: chainOf(n), to, data })
-            const r = await this.client.waitForTransactionReceipt({ hash })
+            const r = await waitReceipt(this.client, hash)
             if (r.status !== 'success') throw new Error('the transaction reverted')
             return hash
           },

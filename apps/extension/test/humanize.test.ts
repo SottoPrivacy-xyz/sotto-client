@@ -72,3 +72,14 @@ test('"made in another tab" and a damaged record keep their own words: not a net
 test('the perps cap message keeps its figure (the terminal and the site show it)', () => {
   assert.match(humanText(new Error('Notional cap: this order would take exposure to $5,200 (cap $5,000)')), /\$5,000/)
 })
+
+test('no fee funds: the fee error says what to do (make a little HYPE private), the same text the quote shows', async () => {
+  const { NO_FEE_FUNDS_TEXT } = await import('../src/popup/humanize')
+  // mainnet fork 2026-12-11: the merge before a stock spend, with no private WHYPE note at all
+  for (const raw of [
+    '[RELAYER_FEE_UNPRICEABLE] relayer fee: cannot bound a relayer fee in 0x1126a6AfA1C0b3dE7dB2cB4C6b2D3a8c9e0F1234',
+    'the relayer cannot price this token',
+  ]) assert.equal(humanText(new Error(raw)), NO_FEE_FUNDS_TEXT, raw)
+  assert.match(NO_FEE_FUNDS_TEXT, /Make a little HYPE private/)
+  assert.doesNotMatch(NO_FEE_FUNDS_TEXT, /USDC/, 'USDC pays its own fee: never named as the missing fee token')
+})

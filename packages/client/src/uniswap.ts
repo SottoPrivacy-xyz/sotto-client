@@ -175,9 +175,12 @@ export async function findBestRoute(opts: {
     ? montraViaQuoteRoutes({ client, tokenIn, tokenOut, amountIn, whype }).catch(() => [] as Route[])
     : Promise.resolve([] as Route[])
 
+  // every venue below is quoted at the same time (one round trip deep each, two for v3 via WHYPE, instead of one
+  // after the other); the routes are collected in the same order as before, so the result is the same
   // --- Montra (HYPE <-> launch)
   const memeSide = tokenIn === whype ? tokenOut : tokenOut === whype ? tokenIn : undefined
-  if (memeSide && (await isMontraHypeLaunch(client, memeSide, { quoteProxyUrl: opts.quoteProxyUrl, fetchImpl: opts.fetchImpl, api: opts.montraApi }))) {
+  const montra = (async (): Promise<Route | null> => {
+    if (!memeSide || !(await isMontraHypeLaunch(client, memeSide, { quoteProxyUrl: opts.quoteProxyUrl, fetchImpl: opts.fetchImpl, api: opts.montraApi }))) return null
     const buy = tokenIn === whype
     const key = hypePoolKey(memeSide)
     const quote = async () => (await client.simulateContract({
@@ -193,14 +196,16 @@ export async function findBestRoute(opts: {
         }),
         requote: async () => withOut(r, await quote()),
       }
-      routes.push(r)
-    } catch {}
-  }
+      return r
+    } catch {
+      return null
+    }
+  })() // a failed launch check fails the whole lookup, as before (the callers catch it)
 
   // --- Uniswap v2
   const v2Paths: Address[][] = [[tokenIn, tokenOut]]
   if (tokenIn !== whype && tokenOut !== whype) v2Paths.push([tokenIn, whype, tokenOut])
-  for (const path of v2Paths) {
+  const v2 = v2Paths.map(async (path): Promise<Route | null> => {
     const quote = async () => {
       const amounts = await client.readContract({ address: UNISWAP.v2Router, abi: v2RouterAbi, functionName: 'getAmountsOut', args: [amountIn, path] })
       return amounts[amounts.length - 1]
@@ -216,12 +221,14 @@ export async function findBestRoute(opts: {
           }),
           requote: async () => withOut(r, await quote()),
         }
-        routes.push(r)
+        return r
       }
     } catch {}
-  }
+    return null
+  })
 
   // --- Uniswap v3
+  let v3: Promise<Route | null>[] = []
   if (opts.v3Quoter) {
     const tiers = async (a: Address, b: Address, amt: bigint) => {
       try {
@@ -252,14 +259,10 @@ export async function findBestRoute(opts: {
       const leg2 = leg1.out > 0n ? await tiers(whype, tokenOut, leg1.out) : { fee: 0, out: 0n }
       return leg2.out > 0n ? v3Route(`Uniswap v3 via WHYPE`, v3Path([tokenIn, whype, tokenOut], [leg1.fee, leg2.fee]), leg2.out, viaRoute) : null
     }
-    const direct = await directRoute()
-    if (direct) routes.push(direct)
-    if (tokenIn !== whype && tokenOut !== whype) {
-      const via = await viaRoute()
-      if (via) routes.push(via)
-    }
+    v3 = [directRoute(), ...(tokenIn !== whype && tokenOut !== whype ? [viaRoute()] : [])]
   }
 
+  for (const r of await Promise.all([montra, ...v2, ...v3])) if (r) routes.push(r)
   routes.push(...(await viaQuote))
   return routes.sort((a, b) => (a.amountOut > b.amountOut ? -1 : 1))
 }
